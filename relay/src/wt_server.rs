@@ -9,12 +9,10 @@ use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UdpSocket;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
-use tokio::task::JoinHandle;
+use tokio::sync::mpsc;
+use tokio::task::{AbortHandle, JoinSet};
 use tracing::{debug, info, warn};
 use wtransport::endpoint::IncomingSession;
 use wtransport::{Connection, Endpoint, RecvStream, SendStream, ServerConfig};
@@ -28,13 +26,26 @@ pub async fn run_wt_server(
     identity: wtransport::Identity,
     ctx: Arc<RelayContext>,
 ) -> Result<()> {
+    serve(bind_endpoint(bind, identity)?, ctx).await
+}
+
+pub(crate) fn bind_endpoint(
+    bind: SocketAddr,
+    identity: wtransport::Identity,
+) -> Result<Endpoint<wtransport::endpoint::endpoint_side::Server>> {
     let config = ServerConfig::builder()
         .with_bind_address(bind)
         .with_identity(identity)
         .keep_alive_interval(Some(Duration::from_secs(5)))
         .build();
 
-    let server = Endpoint::server(config).context("Start WebTransport server")?;
+    Endpoint::server(config).context("Start WebTransport server")
+}
+
+pub(crate) async fn serve(
+    server: Endpoint<wtransport::endpoint::endpoint_side::Server>,
+    ctx: Arc<RelayContext>,
+) -> Result<()> {
     let local_addr = server.local_addr()?;
     info!(%local_addr, "WebTransport (HTTP/3) relay listening");
 
@@ -54,7 +65,7 @@ async fn handle_incoming(incoming: IncomingSession, ctx: Arc<RelayContext>) -> R
     let motd = ctx.motd.as_deref();
     let auth_proxy = ctx.auth_proxy.as_ref();
     let disable_raw_tcp = ctx.disable_raw_tcp;
-    let req = incoming.await?;
+    let req = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming.into_future()).await??;
     let remote_ip = req.remote_address().ip();
     let origin = req.origin().map(str::to_string);
 
@@ -94,8 +105,8 @@ async fn handle_incoming(incoming: IncomingSession, ctx: Arc<RelayContext>) -> R
 }
 
 struct UdpFlow {
-    socket: Arc<UdpSocket>,
-    task: JoinHandle<()>,
+    tx: mpsc::Sender<Vec<u8>>,
+    task: AbortHandle,
 }
 
 async fn run_wt_session(
@@ -160,16 +171,29 @@ async fn run_wt_session(
         .map(|ap| Arc::new(ap.resolve_principal(session_token.as_deref(), disable_raw_tcp)));
 
     // 3. Send SERVER_INFO + READY.
-    let mut server_exts = vec![
-        Extension {
+    let raw = !disable_raw_tcp && principal.as_ref().is_none_or(|p| p.allow_raw_tcp);
+    let mut server_exts = vec![Extension {
+        id: ext_id::STREAM_OPEN_CONFIRM,
+        data: vec![],
+    }];
+    let large_udp = raw
+        && client_info
+            .extensions
+            .iter()
+            .any(|e| e.id == ext_id::UDP_DATA);
+    if raw {
+        server_exts.push(Extension {
             id: ext_id::UDP,
-            data: Vec::new(),
-        },
-        Extension {
-            id: ext_id::STREAM_OPEN_CONFIRM,
-            data: Vec::new(),
-        },
-    ];
+            data: vec![],
+        });
+        if large_udp {
+            server_exts.push(Extension {
+                id: ext_id::UDP_DATA,
+                data: vec![],
+            });
+        }
+        crate::services::advertise(&policy, &mut server_exts);
+    }
     if let (Some(ap), Some(p)) = (&auth_proxy, &principal) {
         server_exts.push(Extension {
             id: ext_id::AUTH_PROXY,
@@ -202,136 +226,91 @@ async fn run_wt_session(
         .write_all(&encode_control_frame(control_msg::READY, &ready_payload))
         .await?;
 
-    let stream_sem = Arc::new(Semaphore::new(policy.max_streams_per_session));
-    let mut stream_limiter = policy.new_stream_limiter();
-    let udp_flows: Arc<Mutex<HashMap<u32, UdpFlow>>> = Arc::new(Mutex::new(HashMap::new()));
-    let tcp_tasks: Arc<Mutex<HashMap<u64, JoinHandle<()>>>> = Arc::new(Mutex::new(HashMap::new()));
-    let next_tcp_id = Arc::new(AtomicU64::new(1));
-    let ctrl_send = Arc::new(Mutex::new(ctrl_send));
-
-    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Result<(u8, Vec<u8>)>>(32);
-    let ctrl_reader_task = tokio::spawn(async move {
-        loop {
-            let res = read_control_frame(&mut ctrl_recv).await;
-            let is_err = res.is_err();
-            if ctrl_tx.send(res).await.is_err() || is_err {
-                break;
-            }
-        }
-    });
-
-    // 4. Main session loop: accept TCP bi-streams, control frames, and UDP datagrams.
+    // Dropping the session on any error cancels all pending binds and open sockets.
+    let mut tasks = JoinSet::new();
+    let mut udp_flows: HashMap<u32, UdpFlow> = HashMap::new();
+    let mut limiter = policy.new_stream_limiter();
+    let (out, mut replies) = mpsc::channel::<Vec<u8>>(32);
+    // Keep the partially read frame alive across select! iterations.
+    let mut frame = Box::pin(read_control_frame(&mut ctrl_recv));
     loop {
         tokio::select! {
-            bi = conn.accept_bi() => {
-                let (send, recv) = bi?;
-                let permit = if stream_limiter.allow() {
-                    Arc::clone(&stream_sem).try_acquire_owned().ok()
-                } else {
-                    None
-                };
-                let Some(permit) = permit else {
-                    let mut send = send;
-                    let _ = send.write_all(&[close_reason::THROTTLED, 0x00]).await;
-                    let _ = send.finish().await;
-                    continue;
-                };
-                let policy = policy.clone();
-                let auth_proxy_c = auth_proxy.clone();
-                let principal_c = principal.clone();
-                let tcp_id = next_tcp_id.fetch_add(1, Ordering::Relaxed);
-                let tcp_tasks_ref = Arc::clone(&tcp_tasks);
-                let handle = tokio::spawn(async move {
-                    if let Err(err) = handle_tcp_stream(
-                        send,
-                        recv,
-                        policy,
-                        auth_proxy_c,
-                        principal_c,
-                        disable_raw_tcp,
-                        permit,
-                    )
-                    .await
-                    {
-                        debug!(?err, "WT TCP stream closed");
-                    }
-                    tcp_tasks_ref.lock().await.remove(&tcp_id);
-                });
-                tcp_tasks.lock().await.insert(tcp_id, handle);
+            result = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                if let Some(Ok((task_id, Some(id)))) = result
+                    && udp_flows.get(&id).is_some_and(|flow| flow.task.id() == task_id) {
+                    udp_flows.remove(&id);
+                }
             }
-            frame_opt = ctrl_rx.recv() => {
-                let Some(frame) = frame_opt else {
-                    break;
+            bi = conn.accept_bi() => {
+                let (mut send, recv) = bi?;
+                if !limiter.allow() || tasks.len() >= policy.max_streams_per_session {
+                    tokio::time::timeout(STREAM_HEADER_TIMEOUT, send.write_all(&[close_reason::THROTTLED, 0])).await??;
+                    continue;
+                }
+                let policy = policy.clone();
+                let auth_proxy = auth_proxy.clone();
+                let principal = principal.clone();
+                tasks.spawn(async move {
+                    if let Err(err) = handle_tcp_stream(send, recv, policy, auth_proxy, principal, !raw).await {
+                        debug!(?err, "WT data stream closed");
+                    }
+                    None
+                });
+            }
+            result = &mut frame => {
+                let (kind, payload) = result?;
+                drop(frame);
+                frame = Box::pin(read_control_frame(&mut ctrl_recv));
+                if kind == control_msg::CLOSE { break; }
+                let Some((id, body)) = payload.split_first_chunk::<4>() else {
+                    bail!("Short UDP control frame");
                 };
-                let (mtype, mpayload) = frame?;
-                match mtype {
+                let id = u32::from_le_bytes(*id);
+                match kind {
                     control_msg::UDP_BIND => {
-                        if !stream_limiter.allow() {
-                            if mpayload.len() >= 4 {
-                                let flow_id = u32::from_le_bytes(mpayload[0..4].try_into().unwrap());
-                                let ctrl_send = Arc::clone(&ctrl_send);
-                                tokio::spawn(async move {
-                                    let _ = send_udp_ctrl(
-                                        &ctrl_send,
-                                        control_msg::UDP_BOUND,
-                                        flow_id,
-                                        close_reason::THROTTLED,
-                                    )
-                                    .await;
-                                });
-                            }
+                        if udp_flows.contains_key(&id) { bail!("Duplicate flow ID"); }
+                        let reason = if !raw { Some(close_reason::BLOCKED) }
+                            else if id == 0 || id >= 1 << 30 || body.len() < 4 || body.len() > 1028 ||
+                                body.len() != 4 + u16::from_le_bytes([body[2],body[3]]) as usize {
+                                Some(close_reason::INVALID_INFO)
+                            } else if !limiter.allow() || tasks.len() >= policy.max_streams_per_session {
+                                Some(close_reason::THROTTLED)
+                            } else { None };
+                        if let Some(reason) = reason {
+                            let msg = udp_reply(control_msg::UDP_BOUND, id, &[reason]);
+                            tokio::time::timeout(STREAM_HEADER_TIMEOUT, ctrl_send.write_all(&msg)).await??;
                             continue;
                         }
-                        let conn_c = conn.clone();
-                        let ctrl_send_c = Arc::clone(&ctrl_send);
-                        let udp_flows_c = Arc::clone(&udp_flows);
-                        let policy_c = policy.clone();
-                        tokio::spawn(async move {
-                            if let Err(err) = handle_udp_bind(
-                                &conn_c,
-                                &ctrl_send_c,
-                                &udp_flows_c,
-                                &policy_c,
-                                &mpayload,
-                            ).await {
-                                debug!(?err, "UDP bind failed");
-                            }
+                        let (tx, rx) = mpsc::channel(64);
+                        let conn = conn.clone();
+                        let policy = policy.clone();
+                        let out = out.clone();
+                        let task = tasks.spawn(async move {
+                            let _ = udp_flow(conn, policy, payload, rx, out, large_udp).await;
+                            Some(id)
                         });
+                        udp_flows.insert(id, UdpFlow { tx, task });
                     }
                     control_msg::UDP_CLOSE => {
-                        if mpayload.len() >= 4 {
-                            let flow_id = u32::from_le_bytes(mpayload[0..4].try_into().unwrap());
-                            if let Some(flow) = udp_flows.lock().await.remove(&flow_id) {
-                                flow.task.abort();
-                            }
-                        }
+                        if let Some(flow) = udp_flows.remove(&id) { flow.task.abort(); }
                     }
-                    control_msg::CLOSE => {
-                        break;
+                    control_msg::UDP_DATA if large_udp && body.len() <= 65507 => {
+                        if let Some(flow) = udp_flows.get(&id) { let _ = flow.tx.try_send(body.to_vec()); }
                     }
                     _ => {}
                 }
             }
+            Some(msg) = replies.recv() => {
+                tokio::time::timeout(STREAM_HEADER_TIMEOUT, ctrl_send.write_all(&msg)).await??;
+            }
             dgram = conn.receive_datagram() => {
                 let dgram = dgram?;
-                if let Ok((flow_id_u64, prefix_len)) = decode_varint(&dgram) {
-                    let flow_id = flow_id_u64 as u32;
-                    let payload = &dgram[prefix_len..];
-                    let sock_opt = udp_flows.lock().await.get(&flow_id).map(|f| Arc::clone(&f.socket));
-                    if let Some(sock) = sock_opt {
-                        let _ = sock.send(payload).await;
-                    }
+                if let Ok((id, n)) = decode_varint(&dgram)
+                    && let Some(flow) = udp_flows.get(&(id as u32)) {
+                    let _ = flow.tx.try_send(dgram[n..].to_vec());
                 }
             }
         }
-    }
-
-    ctrl_reader_task.abort();
-    for (_, handle) in tcp_tasks.lock().await.drain() {
-        handle.abort();
-    }
-    for (_, flow) in udp_flows.lock().await.drain() {
-        flow.task.abort();
     }
     Ok(())
 }
@@ -375,7 +354,6 @@ async fn handle_tcp_stream(
     auth_proxy: Option<Arc<AuthProxy>>,
     principal: Option<Arc<SessionPrincipal>>,
     disable_raw_tcp: bool,
-    _permit: OwnedSemaphorePermit,
 ) -> Result<()> {
     let mut kind_buf = [0u8; 1];
     tokio::time::timeout(STREAM_HEADER_TIMEOUT, recv.read_exact(&mut kind_buf))
@@ -402,6 +380,37 @@ async fn handle_tcp_stream(
         send.write_all(&[0x00, 0x00]).await?;
         let io = tokio::io::join(recv, send);
         return handle_http_proxy_io(io, route, ap, policy).await;
+    }
+
+    if matches!(kind_buf[0], stream_kind::DNS | stream_kind::ECHO) {
+        if disable_raw_tcp {
+            return reject_wt_stream(send, close_reason::BLOCKED).await;
+        }
+        let data = tokio::time::timeout(STREAM_HEADER_TIMEOUT, async {
+            let len = recv.read_u16_le().await? as usize;
+            let mut data = vec![0; len];
+            recv.read_exact(&mut data).await?;
+            Ok::<_, anyhow::Error>(data)
+        })
+        .await??;
+        let response = if kind_buf[0] == stream_kind::DNS {
+            crate::services::resolve(&policy, &data).await
+        } else if let Ok(host) = std::str::from_utf8(&data)
+            && host.len() <= 1024
+        {
+            crate::services::echo(&policy, host).await
+        } else {
+            Err(close_reason::INVALID_INFO)
+        };
+        match response {
+            Ok(data) => {
+                send.write_all(&[0, 0]).await?;
+                send.write_all(&data).await?;
+                send.finish().await?;
+                return Ok(());
+            }
+            Err(reason) => return reject_wt_stream(send, reason).await,
+        }
     }
 
     if kind_buf[0] != stream_kind::TCP {
@@ -488,103 +497,57 @@ async fn handle_tcp_stream(
     Ok(())
 }
 
-async fn handle_udp_bind(
-    conn: &Connection,
-    ctrl_send: &Arc<Mutex<SendStream>>,
-    udp_flows: &Arc<Mutex<HashMap<u32, UdpFlow>>>,
-    policy: &SecurityPolicy,
-    payload: &[u8],
-) -> Result<()> {
-    if payload.len() < 8 {
-        return Ok(());
-    }
-    let flow_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
-    let fail_reason = if flow_id >= (1 << 30)
-        || payload.len() < 8 + u16::from_le_bytes(payload[6..8].try_into().unwrap()) as usize
-    {
-        Some(close_reason::INVALID_INFO)
-    } else if udp_flows.lock().await.len() >= policy.max_streams_per_session {
-        Some(close_reason::THROTTLED)
-    } else {
-        None
-    };
-    if let Some(reason) = fail_reason {
-        return send_udp_ctrl(ctrl_send, control_msg::UDP_BOUND, flow_id, reason).await;
-    }
-    let port = u16::from_le_bytes(payload[4..6].try_into().unwrap());
-    let host_len = u16::from_le_bytes(payload[6..8].try_into().unwrap()) as usize;
-    let Ok(host) = std::str::from_utf8(&payload[8..8 + host_len]) else {
-        return send_udp_ctrl(
-            ctrl_send,
-            control_msg::UDP_BOUND,
-            flow_id,
-            close_reason::INVALID_INFO,
-        )
-        .await;
-    };
-
-    let sock = match connect_udp(host, port, policy).await {
-        Ok(s) => Arc::new(s),
-        Err(reason) => {
-            send_udp_ctrl(ctrl_send, control_msg::UDP_BOUND, flow_id, reason).await?;
-            return Ok(());
-        }
-    };
-
-    let sock_recv = Arc::clone(&sock);
-    let conn_clone = conn.clone();
-    let ctrl_send_exit = Arc::clone(ctrl_send);
-    let udp_flows_exit = Arc::clone(udp_flows);
-    let task = tokio::spawn(async move {
-        let mut buf = vec![0u8; 4096];
-        let mut prefix = Vec::with_capacity(8);
-        if encode_varint(flow_id as u64, &mut prefix).is_err() {
-            return;
-        }
-        while let Ok(n) = sock_recv.recv(&mut buf).await {
-            let mut pkt = Vec::with_capacity(prefix.len() + n);
-            pkt.extend_from_slice(&prefix);
-            pkt.extend_from_slice(&buf[..n]);
-            match conn_clone.send_datagram(pkt) {
-                Ok(()) => {}
-                Err(wtransport::error::SendDatagramError::TooLarge) => continue,
-                Err(_) => break,
-            }
-        }
-        udp_flows_exit.lock().await.remove(&flow_id);
-        let _ = send_udp_ctrl(
-            &ctrl_send_exit,
-            control_msg::UDP_CLOSE,
-            flow_id,
-            close_reason::NETWORK_ERROR,
-        )
-        .await;
-    });
-
-    if let Some(old) = udp_flows
-        .lock()
-        .await
-        .insert(flow_id, UdpFlow { socket: sock, task })
-    {
-        old.task.abort();
-    }
-    send_udp_ctrl(ctrl_send, control_msg::UDP_BOUND, flow_id, 0x00).await?;
-    Ok(())
+fn udp_reply(kind: u8, id: u32, data: &[u8]) -> Vec<u8> {
+    let mut payload = id.to_le_bytes().to_vec();
+    payload.extend_from_slice(data);
+    encode_control_frame(kind, &payload)
 }
 
-async fn send_udp_ctrl(
-    ctrl_send: &Arc<Mutex<SendStream>>,
-    msg_type: u8,
-    flow_id: u32,
-    code: u8,
+async fn udp_flow(
+    conn: Connection,
+    policy: SecurityPolicy,
+    payload: Vec<u8>,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    out: mpsc::Sender<Vec<u8>>,
+    large_udp: bool,
 ) -> Result<()> {
-    let mut payload = [0u8; 5];
-    payload[0..4].copy_from_slice(&flow_id.to_le_bytes());
-    payload[4] = code;
-    ctrl_send
-        .lock()
-        .await
-        .write_all(&encode_control_frame(msg_type, &payload))
+    let id = u32::from_le_bytes(payload[..4].try_into().unwrap());
+    let port = u16::from_le_bytes([payload[4], payload[5]]);
+    let result = match std::str::from_utf8(&payload[8..]) {
+        Ok(host) => connect_udp(host, port, &policy).await,
+        Err(_) => Err(close_reason::INVALID_INFO),
+    };
+    let status = result.as_ref().err().copied().unwrap_or(0);
+    out.send(udp_reply(control_msg::UDP_BOUND, id, &[status]))
+        .await?;
+    let Ok(socket) = result else { return Ok(()) };
+    let mut buf = vec![0; 65535];
+    let mut prefix = Vec::new();
+    encode_varint(id as u64, &mut prefix)?;
+    let reason = loop {
+        tokio::select! {
+            packet = rx.recv() => {
+                let Some(packet) = packet else { return Ok(()) };
+                if let Err(err) = socket.send(&packet).await { break crate::services::udp_error(err); }
+            }
+            result = socket.recv(&mut buf) => {
+                let n = match result { Ok(n) => n, Err(err) => break crate::services::udp_error(err) };
+                let mut pkt = Vec::with_capacity(prefix.len() + n);
+                pkt.extend_from_slice(&prefix);
+                pkt.extend_from_slice(&buf[..n]);
+                match conn.send_datagram(pkt) {
+                    Ok(()) => {}
+                    Err(wtransport::error::SendDatagramError::TooLarge) => {
+                        if large_udp && n <= 65507 {
+                            let _ = out.try_send(udp_reply(control_msg::UDP_DATA, id, &buf[..n]));
+                        }
+                    }
+                    Err(_) => break close_reason::NETWORK_ERROR,
+                }
+            }
+        }
+    };
+    out.send(udp_reply(control_msg::UDP_CLOSE, id, &[reason]))
         .await?;
     Ok(())
 }

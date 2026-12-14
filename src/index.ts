@@ -1,4 +1,4 @@
-export { WispClient } from "./client.js";
+export { WispClient } from "./client.ts";
 export {
   CONTROL_MSG,
   EXT_ID,
@@ -22,7 +22,7 @@ export {
   encodeWsConnectPayload,
   encodeWsPacket,
   varintLength,
-} from "./protocol.js";
+} from "./protocol.ts";
 export type {
   AuthProxyRoute,
   WebSocketConstructor,
@@ -42,13 +42,13 @@ export type {
   WispTransportMode,
   WispUdpFlow,
   WispUdpFlowEvents,
-} from "./types.js";
+} from "./types.ts";
 export {
   wispWtBackend,
   type UnkernelNetBackend,
   type UnkernelNetConnection,
   type UnkernelNetConnectionEvents,
   type WispWtBackend,
-} from "./unkernel.js";
-export { WispWebSocketSession } from "./ws-session.js";
-export { WispWebTransportSession } from "./wt-session.js";
+} from "./unkernel.ts";
+export { WispWebSocketSession } from "./ws-session.ts";
+export { WispWebTransportSession } from "./wt-session.ts";

@@ -1,4 +1,4 @@
-import type { AuthProxyRoute } from "./types.js";
+import type { AuthProxyRoute } from "./types.ts";
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -7,6 +7,8 @@ export const STREAM_KIND = {
   CONTROL: 0x00,
   TCP: 0x01,
   HTTP_PROXY: 0x02,
+  DNS: 0xf0,
+  ECHO: 0xf1,
 } as const;
 
 export const CONTROL_MSG = {
@@ -16,6 +18,7 @@ export const CONTROL_MSG = {
   UDP_BIND: 0x10,
   UDP_BOUND: 0x11,
   UDP_CLOSE: 0x12,
+  UDP_DATA: 0x13,
 } as const;
 
 export const WS_PKT = {
@@ -40,6 +43,10 @@ export const EXT_ID = {
   STREAM_OPEN_CONFIRM: 0x05,
   BEARER_AUTH: 0x10,
   AUTH_PROXY: 0x11,
+  ABSOLUTE_CREDIT: 0x12,
+  UDP_DATA: 0x13,
+  DNS: STREAM_KIND.DNS,
+  ECHO: STREAM_KIND.ECHO,
 } as const;
 
 export const WISP_CLOSE_REASON = {
@@ -94,11 +101,13 @@ export function describeCloseReason(reason: number): string {
  */
 export class WispCloseError extends Error {
   readonly reason: number;
+  readonly code?: string;
 
   constructor(reason: number, prefix = "wisp") {
     super(`${prefix}: ${describeCloseReason(reason)}`);
     this.name = "WispCloseError";
     this.reason = reason;
+    if (reason === WISP_CLOSE_REASON.CONNECTION_REFUSED) this.code = "ECONNREFUSED";
   }
 }
 
@@ -138,6 +147,7 @@ export function decodeInfo(buf: Uint8Array): WispInfoPayload {
   }
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const major = buf[0] ?? 0;
+  if (major !== 2) throw new Error("Unsupported INFO version");
   const minor = buf[1] ?? 0;
   let pos = 2;
   const extensions: WispExtension[] = [];
@@ -167,6 +177,7 @@ export function encodeControlFrame(msgType: number, payload: Uint8Array): Uint8A
 
 export function encodeTcpConnectHeader(host: string, port: number, flags = 0x01): Uint8Array {
   const hostBytes = textEncoder.encode(host);
+  if (hostBytes.length > 1024 || !Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError("Invalid destination");
   const out = new Uint8Array(6 + hostBytes.length);
   const dv = new DataView(out.buffer);
   out[0] = STREAM_KIND.TCP;
@@ -179,6 +190,7 @@ export function encodeTcpConnectHeader(host: string, port: number, flags = 0x01)
 
 export function encodeHttpProxyConnectHeader(routeId: string, flags = 0x01): Uint8Array {
   const routeBytes = textEncoder.encode(routeId);
+  if (routeBytes.length > 1024) throw new RangeError("Invalid route ID");
   const out = new Uint8Array(4 + routeBytes.length);
   const dv = new DataView(out.buffer);
   out[0] = STREAM_KIND.HTTP_PROXY;
@@ -190,6 +202,7 @@ export function encodeHttpProxyConnectHeader(routeId: string, flags = 0x01): Uin
 
 export function encodeUdpBindPayload(flowId: number, host: string, port: number): Uint8Array {
   const hostBytes = textEncoder.encode(host);
+  if (hostBytes.length > 1024 || !Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError("Invalid destination");
   const out = new Uint8Array(8 + hostBytes.length);
   const dv = new DataView(out.buffer);
   dv.setUint32(0, flowId, true);
@@ -225,6 +238,7 @@ export function encodeWsPacket(
 
 export function encodeWsConnectPayload(streamType: number, host: string, port: number): Uint8Array {
   const hostBytes = textEncoder.encode(host);
+  if (hostBytes.length > 1024 || !Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError("Invalid destination");
   const out = new Uint8Array(3 + hostBytes.length);
   out[0] = streamType;
   new DataView(out.buffer).setUint16(1, port, true);
@@ -256,12 +270,12 @@ export function encodeVarint(value: number): Uint8Array {
 }
 
 export function decodeVarint(buf: Uint8Array, offset = 0): { value: number; bytesRead: number } {
-  if (offset >= buf.length) {
+  if (!Number.isInteger(offset) || offset < 0 || offset >= buf.length) {
     throw new Error("Empty varint buffer");
   }
   const first = buf[offset] ?? 0;
   const len = 1 << (first >> 6);
-  if (offset + len > buf.length) {
+  if (len > 4 || offset + len > buf.length) {
     throw new Error("Truncated varint");
   }
   let value = first & 0x3f;

@@ -127,6 +127,17 @@ After `UDP_BIND` / `UDP_BOUND` succeeds on the Control Stream, UDP packets are s
 
 - Flow IDs `1..63` use 1 byte; `64..16383` use 2 bytes.
 - Clients enforce `maxDatagramSize - varintLen(flowId)` before sending.
+- When both INFO messages include the empty extension `0x13`, larger UDP payloads (up to 65507 bytes) use a control frame `UDP_DATA` (`0x13`) with `[flow_id: u32 LE][payload]`. These packets use reliable delivery and may arrive out of order with respect to native datagrams.
+
+### 2.6 DNS and ICMP echo
+
+The relay advertises empty extensions `0xf0` (DNS) and `0xf1` (IPv4 echo) when enabled for the session. Each request opens one bidirectional stream with `[kind: extension ID][length: u16 LE][data]` and FIN. The response starts with the two-byte TCP status header, followed by the answer and FIN. DNS exchanges complete DNS messages. Echo takes a UTF-8 host and succeeds with an empty answer. A timeout returns `0x43`.
+
+On WebSocket the same IDs are CONNECT types with port zero. Wisp v2 advertises these in INFO. For legacy unkernel v1 clients the relay appends `kw` and a flags byte (bit 0 DNS, bit 1 echo) to the initial CONTINUE when either service is enabled. DNS uses an empty host followed by one DATA query. Echo uses the target host. Success sends one DATA answer and voluntary CLOSE.
+
+### 2.7 WebSocket flow control
+
+When both peers advertise empty INFO extension `0x12`, the stream-zero CONTINUE still supplies a u32 initial window in packets. Each subsequent TCP or HTTP proxy CONTINUE carries a **u64 little-endian exclusive DATA packet limit**. It equals packets written to the target plus the initial window. The sender counts every DATA packet sent since CONNECT, including packets still in flight, and sends while that count is below the greatest limit received. Duplicate or stale updates grant no extra credit. A DATA payload is at most 65536 bytes. Unextended peers keep the original four-byte packet budget.
 
 ---
 
@@ -184,4 +195,4 @@ When `--auth-proxy-config <path.json>` is enabled on the `wisp-wt` relay, the re
   - Method and path glob/prefix allow-lists enforced per route (`403` on mismatch).
   - Configured `strip_request_headers` and hop-by-hop headers are stripped before `inject_headers` are applied; `Host` is overwritten with the pinned upstream host.
   - Upstream dialing is SSRF-checked via `resolve_and_check_target`; `3xx` redirects are returned raw without following.
-  - `--disable-raw-tcp` disables raw `0x01` TCP streams when operating as an auth-proxy-only relay.
+  - `--disable-raw-tcp` disables raw TCP, UDP, DNS and ICMP when operating as an auth-proxy-only relay.

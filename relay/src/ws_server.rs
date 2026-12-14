@@ -14,11 +14,11 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::accept_hdr_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tracing::{debug, info, warn};
 
@@ -34,6 +34,14 @@ pub async fn run_ws_server(
     let listener = TcpListener::bind(bind)
         .await
         .context("Bind WebSocket server")?;
+    serve(listener, tls_config, ctx).await
+}
+
+pub(crate) async fn serve(
+    listener: TcpListener,
+    tls_config: Option<Arc<rustls::ServerConfig>>,
+    ctx: Arc<RelayContext>,
+) -> Result<()> {
     let local_addr = listener.local_addr()?;
     let tls_acceptor = tls_config.map(TlsAcceptor::from);
     info!(%local_addr, tls = tls_acceptor.is_some(), "WebSocket Wisp fallback relay listening");
@@ -60,9 +68,14 @@ pub async fn run_ws_server(
     }
 }
 
-async fn finish_writer(out_tx: mpsc::Sender<Vec<u8>>, writer_task: JoinHandle<()>) {
+async fn finish_writer(out_tx: mpsc::Sender<Vec<u8>>, mut writer_task: JoinHandle<()>) {
     drop(out_tx);
-    let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
 }
 
 async fn handle_ws_conn<S>(stream: S, peer: SocketAddr, ctx: Arc<RelayContext>) -> Result<()>
@@ -83,69 +96,98 @@ where
     let mut http_token: Option<String> = None;
 
     let mut ws_cfg = WebSocketConfig::default();
-    ws_cfg.max_message_size = Some(16 * 1024 * 1024);
-    ws_cfg.max_frame_size = Some(16 * 1024 * 1024);
+    ws_cfg.max_message_size = Some(65536 + 5);
+    ws_cfg.max_frame_size = Some(65536 + 5);
 
     #[allow(clippy::result_large_err)]
-    let ws = accept_hdr_async_with_config(
-        stream,
-        |req: &Request, mut resp: Response| {
-            let origin = req.headers().get("origin").and_then(|v| v.to_str().ok());
-            if !policy.check_origin(origin) {
-                warn!(?origin, %peer, "Rejected WebSocket session: disallowed Origin");
-                return Err(ErrorResponse::new(Some("Forbidden origin".into())));
-            }
-
-            let path = req
-                .uri()
-                .path_and_query()
-                .map(|pq| pq.as_str())
-                .unwrap_or("/");
-            let auth_hdr = req
-                .headers()
-                .get("authorization")
-                .and_then(|v| v.to_str().ok());
-            let token = extract_http_token(path, auth_hdr);
-            if token.is_some() {
-                if !policy.verify_token(token.as_deref()) {
-                    warn!(%peer, "Rejected WebSocket session: invalid HTTP token");
-                    return Err(ErrorResponse::new(Some("Unauthorized".into())));
+    let ws = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        accept_hdr_async_with_config(
+            stream,
+            |req: &Request, mut resp: Response| {
+                let origin = req.headers().get("origin").and_then(|v| v.to_str().ok());
+                if !policy.check_origin(origin) {
+                    warn!(?origin, %peer, "Rejected WebSocket session: disallowed Origin");
+                    return Err(tokio_tungstenite::tungstenite::http::Response::builder()
+                        .status(403)
+                        .body(Some("Forbidden origin".into()))
+                        .unwrap());
                 }
-                http_token = token;
-            }
 
-            if let Some(proto) = req.headers().get("sec-websocket-protocol")
-                && let Ok(p) = proto.to_str()
-                && p.split(',').map(str::trim).any(|s| s == "wisp-v2")
-            {
-                is_v2 = true;
-                if let Ok(val) = "wisp-v2".parse() {
-                    resp.headers_mut().insert("sec-websocket-protocol", val);
+                let path = req
+                    .uri()
+                    .path_and_query()
+                    .map(|pq| pq.as_str())
+                    .unwrap_or("/");
+                let auth_hdr = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok());
+                let token = extract_http_token(path, auth_hdr);
+                if token.is_some() {
+                    if !policy.verify_token(token.as_deref()) {
+                        warn!(%peer, "Rejected WebSocket session: invalid HTTP token");
+                        return Err(tokio_tungstenite::tungstenite::http::Response::builder()
+                            .status(401)
+                            .body(Some("Unauthorized".into()))
+                            .unwrap());
+                    }
+                    http_token = token;
                 }
-            }
-            Ok(resp)
-        },
-        Some(ws_cfg),
+
+                if let Some(proto) = req.headers().get("sec-websocket-protocol")
+                    && let Ok(p) = proto.to_str()
+                    && p.split(',').map(str::trim).any(|s| s == "wisp-v2")
+                {
+                    is_v2 = true;
+                    if let Ok(val) = "wisp-v2".parse() {
+                        resp.headers_mut().insert("sec-websocket-protocol", val);
+                    }
+                }
+                Ok(resp)
+            },
+            Some(ws_cfg),
+        ),
     )
-    .await?;
+    .await??;
 
     let (mut ws_sink, mut ws_stream) = ws.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(512);
 
     let writer_task = tokio::spawn(async move {
         while let Some(pkt) = out_rx.recv().await {
-            if ws_sink.send(Message::Binary(pkt.into())).await.is_err() {
+            if !matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(30),
+                    ws_sink.send(Message::Binary(pkt.into()))
+                )
+                .await,
+                Ok(Ok(()))
+            ) {
                 break;
             }
         }
     });
 
     let mut session_token = http_token.clone();
+    let mut absolute = false;
     if is_v2 {
         let mut exts = vec![Extension {
-            id: ext_id::UDP,
+            id: ext_id::ABSOLUTE_CREDIT,
             data: Vec::new(),
         }];
+        if !disable_raw_tcp
+            && auth_proxy.as_ref().is_none_or(|ap| {
+                ap.resolve_principal(session_token.as_deref(), false)
+                    .allow_raw_tcp
+            })
+        {
+            exts.push(Extension {
+                id: ext_id::UDP,
+                data: vec![],
+            });
+            crate::services::advertise(policy, &mut exts);
+        }
         if let Some(ap) = &auth_proxy {
             let p = ap.resolve_principal(session_token.as_deref(), disable_raw_tcp);
             exts.push(Extension {
@@ -174,7 +216,7 @@ where
             finish_writer(out_tx, writer_task).await;
             return Ok(());
         };
-        if first.len() < 5 || first[0] != ws_pkt::INFO {
+        if first.len() < 5 || first[..5] != [ws_pkt::INFO, 0, 0, 0, 0] {
             let _ = out_tx
                 .send(encode_ws_packet(
                     ws_pkt::CLOSE,
@@ -186,6 +228,10 @@ where
             return Ok(());
         }
         let client_info = decode_info(&first[5..])?;
+        absolute = client_info
+            .extensions
+            .iter()
+            .any(|e| e.id == ext_id::ABSOLUTE_CREDIT);
         let info_tok = extract_token_from_info(&client_info);
         if policy.requires_auth() && session_token.is_none() {
             let reason = match info_tok {
@@ -220,36 +266,38 @@ where
         .as_ref()
         .map(|ap| Arc::new(ap.resolve_principal(session_token.as_deref(), disable_raw_tcp)));
 
-    // Send initial CONTINUE on stream 0.
+    let raw = !disable_raw_tcp && principal.as_ref().is_none_or(|p| p.allow_raw_tcp);
+    let mut initial = INITIAL_BUFFER.to_le_bytes().to_vec();
+    if !is_v2 && raw {
+        // Legacy unkernel clients discover DNS and echo in the v1 greeting.
+        let flags = u8::from(!policy.dns_servers.is_empty()) | (u8::from(policy.icmp_echo) << 1);
+        if flags != 0 {
+            initial.extend_from_slice(&[b'k', b'w', flags]);
+        }
+    }
     let _ = out_tx
-        .send(encode_ws_packet(
-            ws_pkt::CONTINUE,
-            0,
-            &INITIAL_BUFFER.to_le_bytes(),
-        ))
+        .send(encode_ws_packet(ws_pkt::CONTINUE, 0, &initial))
         .await;
 
     struct StreamEntry {
-        instance: u64,
         tx: mpsc::Sender<Vec<u8>>,
-        task: JoinHandle<()>,
+        task: AbortHandle,
+        udp: bool,
     }
-
     let mut streams: HashMap<u32, StreamEntry> = HashMap::new();
-    let (done_tx, mut done_rx) = mpsc::channel::<(u32, u64)>(128);
-    let mut next_instance: u64 = 0;
+    let mut tasks = JoinSet::new();
     let mut stream_limiter = policy.new_stream_limiter();
 
     loop {
         let msg = tokio::select! {
-            done_id = done_rx.recv() => {
-                if let Some((id, inst)) = done_id
-                    && streams.get(&id).is_some_and(|e| e.instance == inst)
-                {
+            result = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                if let Some(Ok((task, id))) = result
+                    && streams.get(&id).is_some_and(|entry| entry.task.id() == task) {
                     streams.remove(&id);
                 }
                 continue;
             }
+            _ = out_tx.closed() => break,
             next_msg = ws_stream.next() => {
                 match next_msg {
                     Some(Ok(m)) => m,
@@ -261,151 +309,121 @@ where
         if data.len() < 5 {
             continue;
         }
-        let pkt_type = data[0];
-        let stream_id = u32::from_le_bytes(data[1..5].try_into().unwrap());
+        let id = u32::from_le_bytes(data[1..5].try_into().unwrap());
+        if id == 0 {
+            break;
+        }
         let payload = &data[5..];
 
-        match pkt_type {
+        match data[0] {
             ws_pkt::CONNECT => {
-                if payload.len() < 4
-                    || !stream_limiter.allow()
-                    || streams.len() >= policy.max_streams_per_session
-                {
-                    let reason = if payload.len() < 4 {
-                        close_reason::INVALID_INFO
-                    } else {
-                        close_reason::THROTTLED
-                    };
-                    send_ws_close(&out_tx, stream_id, reason).await;
+                if !(3..=1027).contains(&payload.len()) {
+                    send_ws_close(&out_tx, id, close_reason::INVALID_INFO).await;
                     continue;
                 }
-                let stype = payload[0];
+                if !stream_limiter.allow() || streams.len() >= policy.max_streams_per_session {
+                    send_ws_close(&out_tx, id, close_reason::THROTTLED).await;
+                    continue;
+                }
+                let kind = payload[0];
                 let port = u16::from_le_bytes([payload[1], payload[2]]);
                 let Ok(host) = std::str::from_utf8(&payload[3..]) else {
-                    let _ = out_tx
-                        .send(encode_ws_packet(
-                            ws_pkt::CLOSE,
-                            stream_id,
-                            &[close_reason::INVALID_INFO],
-                        ))
-                        .await;
+                    send_ws_close(&out_tx, id, close_reason::INVALID_INFO).await;
                     continue;
                 };
-
-                let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(INITIAL_BUFFER as usize);
-                next_instance = next_instance.wrapping_add(1);
-                let instance = next_instance;
-                let guard = StreamDropGuard {
-                    stream_id,
-                    instance,
-                    done_tx: done_tx.clone(),
-                };
-
-                let task = match stype {
-                    ws_stream_type::TCP => {
-                        if disable_raw_tcp || principal.as_ref().is_some_and(|p| !p.allow_raw_tcp) {
-                            send_ws_close(&out_tx, stream_id, close_reason::BLOCKED).await;
-                            continue;
-                        }
-                        spawn_ws_tcp(
-                            guard,
-                            stream_id,
-                            host.to_string(),
-                            port,
-                            policy.clone(),
-                            in_rx,
-                            out_tx.clone(),
-                        )
-                    }
-                    ws_stream_type::UDP => spawn_ws_udp(
-                        guard,
-                        stream_id,
-                        host.to_string(),
-                        port,
-                        policy.clone(),
-                        in_rx,
-                        out_tx.clone(),
-                    ),
-                    ws_stream_type::HTTP_PROXY => {
-                        let (ap, route) = match AuthProxy::authorize_route(
-                            auth_proxy,
-                            principal.as_deref(),
-                            host,
-                        ) {
-                            Ok(res) => res,
-                            Err(reason) => {
-                                send_ws_close(&out_tx, stream_id, reason).await;
-                                continue;
+                if kind != ws_stream_type::HTTP_PROXY && !raw {
+                    send_ws_close(&out_tx, id, close_reason::BLOCKED).await;
+                    continue;
+                }
+                let (tx, mut rx) = mpsc::channel::<Vec<u8>>(INITIAL_BUFFER as usize);
+                let out = out_tx.clone();
+                let policy = policy.clone();
+                let host = host.to_string();
+                let ap = auth_proxy.cloned();
+                let principal = principal.clone();
+                let task = tasks.spawn(async move {
+                    match kind {
+                        ws_stream_type::TCP => {
+                            match connect_tcp(&host, port, &policy, CONNECT_TIMEOUT).await {
+                                Ok(tcp) => {
+                                    let _ = tcp.set_nodelay(true);
+                                    bridge_ws_io(tcp, id, rx, out, absolute).await;
+                                }
+                                Err(reason) => send_ws_close(&out, id, reason).await,
                             }
-                        };
-                        spawn_ws_http_proxy(
-                            guard,
-                            stream_id,
-                            route,
-                            ap,
-                            policy.clone(),
-                            in_rx,
-                            out_tx.clone(),
-                        )
+                        }
+                        ws_stream_type::UDP => ws_udp(id, &host, port, policy, rx, out).await,
+                        ws_stream_type::HTTP_PROXY => {
+                            match AuthProxy::authorize_route(
+                                ap.as_ref(),
+                                principal.as_deref(),
+                                &host,
+                            ) {
+                                Ok((ap, route)) => {
+                                    let (client_io, relay_io) = tokio::io::duplex(64 * 1024);
+                                    let _ = tokio::join!(
+                                        handle_http_proxy_io(client_io, route, ap, policy),
+                                        bridge_ws_io(relay_io, id, rx, out, absolute),
+                                    );
+                                }
+                                Err(reason) => send_ws_close(&out, id, reason).await,
+                            }
+                        }
+                        ws_stream_type::DNS | ws_stream_type::ECHO if port == 0 => {
+                            let result = if kind == ws_stream_type::DNS {
+                                match tokio::time::timeout(HANDSHAKE_TIMEOUT, rx.recv()).await {
+                                    Ok(Some(query)) => {
+                                        crate::services::resolve(&policy, &query).await
+                                    }
+                                    _ => Err(close_reason::CONNECT_TIMEOUT),
+                                }
+                            } else {
+                                crate::services::echo(&policy, &host).await
+                            };
+                            let reason = match result {
+                                Ok(reply) => {
+                                    let _ =
+                                        out.send(encode_ws_packet(ws_pkt::DATA, id, &reply)).await;
+                                    close_reason::VOLUNTARY
+                                }
+                                Err(reason) => reason,
+                            };
+                            send_ws_close(&out, id, reason).await;
+                        }
+                        _ => send_ws_close(&out, id, close_reason::INVALID_INFO).await,
                     }
-                    _ => {
-                        send_ws_close(&out_tx, stream_id, close_reason::INVALID_INFO).await;
-                        continue;
-                    }
+                    id
+                });
+                let entry = StreamEntry {
+                    tx,
+                    task,
+                    udp: kind == ws_stream_type::UDP,
                 };
-                if let Some(old) = streams.insert(
-                    stream_id,
-                    StreamEntry {
-                        instance,
-                        tx: in_tx,
-                        task,
-                    },
-                ) {
+                if let Some(old) = streams.insert(id, entry) {
                     old.task.abort();
                 }
             }
             ws_pkt::DATA => {
-                if let Some(entry) = streams.get(&stream_id)
+                if let Some(entry) = streams.get(&id)
                     && entry.tx.try_send(payload.to_vec()).is_err()
+                    && !entry.udp
                 {
-                    if let Some(removed) = streams.remove(&stream_id) {
-                        removed.task.abort();
-                    }
-                    let _ = out_tx
-                        .send(encode_ws_packet(
-                            ws_pkt::CLOSE,
-                            stream_id,
-                            &[close_reason::THROTTLED],
-                        ))
-                        .await;
+                    entry.task.abort();
+                    streams.remove(&id);
+                    send_ws_close(&out_tx, id, close_reason::THROTTLED).await;
                 }
             }
             ws_pkt::CLOSE => {
-                if let Some(entry) = streams.remove(&stream_id) {
+                if let Some(entry) = streams.remove(&id) {
                     entry.task.abort();
                 }
             }
             _ => {}
         }
     }
-
-    for (_, entry) in streams.drain() {
-        entry.task.abort();
-    }
+    drop(tasks);
     finish_writer(out_tx, writer_task).await;
     Ok(())
-}
-
-struct StreamDropGuard {
-    stream_id: u32,
-    instance: u64,
-    done_tx: mpsc::Sender<(u32, u64)>,
-}
-
-impl Drop for StreamDropGuard {
-    fn drop(&mut self) {
-        let _ = self.done_tx.try_send((self.stream_id, self.instance));
-    }
 }
 
 async fn send_ws_close(out_tx: &mpsc::Sender<Vec<u8>>, stream_id: u32, reason: u8) {
@@ -419,29 +437,36 @@ async fn bridge_ws_io<IO: AsyncRead + AsyncWrite + Unpin>(
     stream_id: u32,
     mut in_rx: mpsc::Receiver<Vec<u8>>,
     out_tx: mpsc::Sender<Vec<u8>>,
+    absolute: bool,
 ) {
     let (mut reader, mut writer) = tokio::io::split(io);
     let out_w = out_tx.clone();
     let c2s = async move {
-        let mut received: u32 = 0;
+        let mut written = 0u64;
+        let step = u64::from(INITIAL_BUFFER / 2);
         while let Some(chunk) = in_rx.recv().await {
             if writer.write_all(&chunk).await.is_err() {
+                send_ws_close(&out_w, stream_id, close_reason::NETWORK_ERROR).await;
                 break;
             }
-            received += 1;
-            if received >= INITIAL_BUFFER / 2 {
-                received = 0;
-                let cap = (INITIAL_BUFFER as usize).saturating_sub(in_rx.len()) as u32;
-                let _ = out_w
-                    .send(encode_ws_packet(
-                        ws_pkt::CONTINUE,
-                        stream_id,
-                        &cap.to_le_bytes(),
-                    ))
-                    .await;
+            written += 1;
+            if written.is_multiple_of(step) {
+                // Absolute, exclusive DATA packet limit. For legacy peers issue
+                // only the credits we have actually retired since the last update.
+                let credit = if absolute {
+                    (written + u64::from(INITIAL_BUFFER)).to_le_bytes().to_vec()
+                } else {
+                    (INITIAL_BUFFER / 2).to_le_bytes().to_vec()
+                };
+                if out_w
+                    .send(encode_ws_packet(ws_pkt::CONTINUE, stream_id, &credit))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
             }
         }
-        let _ = writer.shutdown().await;
     };
     let s2c = async move {
         let mut buf = vec![0u8; 32 * 1024];
@@ -467,95 +492,72 @@ async fn bridge_ws_io<IO: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     };
-    tokio::join!(c2s, s2c);
+    // Wisp-WS CLOSE ends both directions, including a blocked writer.
+    tokio::select! { _ = c2s => {}, _ = s2c => {} }
 }
 
-fn spawn_ws_tcp(
-    guard: StreamDropGuard,
-    stream_id: u32,
-    host: String,
+async fn ws_udp(
+    id: u32,
+    host: &str,
     port: u16,
     policy: SecurityPolicy,
-    in_rx: mpsc::Receiver<Vec<u8>>,
-    out_tx: mpsc::Sender<Vec<u8>>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let _guard = guard;
-        let tcp = match connect_tcp(&host, port, &policy, CONNECT_TIMEOUT).await {
-            Ok(s) => s,
-            Err(r) => {
-                send_ws_close(&out_tx, stream_id, r).await;
-                return;
-            }
-        };
-        let _ = tcp.set_nodelay(true);
-        bridge_ws_io(tcp, stream_id, in_rx, out_tx).await;
-    })
-}
-
-fn spawn_ws_udp(
-    guard: StreamDropGuard,
-    stream_id: u32,
-    host: String,
-    port: u16,
-    policy: SecurityPolicy,
-    mut in_rx: mpsc::Receiver<Vec<u8>>,
-    out_tx: mpsc::Sender<Vec<u8>>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let _guard = guard;
-        let sock = match connect_udp(&host, port, &policy).await {
-            Ok(s) => Arc::new(s),
-            Err(r) => {
-                send_ws_close(&out_tx, stream_id, r).await;
-                return;
-            }
-        };
-        let sock_r = Arc::clone(&sock);
-        let out_r = out_tx.clone();
-        let c2s = async move {
-            while let Some(chunk) = in_rx.recv().await {
-                if sock.send(&chunk).await.is_err() {
-                    break;
-                }
-            }
-        };
-        let s2c = async move {
-            let mut buf = vec![0u8; 4096];
-            while let Ok(n) = sock_r.recv(&mut buf).await {
-                if out_r
-                    .send(encode_ws_packet(ws_pkt::DATA, stream_id, &buf[..n]))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        };
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    out: mpsc::Sender<Vec<u8>>,
+) {
+    let sock = match connect_udp(host, port, &policy).await {
+        Ok(s) => s,
+        Err(reason) => return send_ws_close(&out, id, reason).await,
+    };
+    let mut buf = vec![0; 65535];
+    let reason = loop {
         tokio::select! {
-            _ = c2s => {}
-            _ = s2c => {}
+            packet = rx.recv() => {
+                let Some(packet) = packet else { return };
+                if let Err(err) = sock.send(&packet).await { break crate::services::udp_error(err); }
+            }
+            result = sock.recv(&mut buf) => {
+                match result {
+                    Ok(n) => { let _ = out.try_send(encode_ws_packet(ws_pkt::DATA, id, &buf[..n])); }
+                    Err(err) => break crate::services::udp_error(err),
+                }
+            }
         }
-    })
+    };
+    send_ws_close(&out, id, reason).await;
 }
 
-fn spawn_ws_http_proxy(
-    guard: StreamDropGuard,
-    stream_id: u32,
-    route: Arc<crate::auth_proxy::CompiledRoute>,
-    ap: Arc<AuthProxy>,
-    policy: SecurityPolicy,
-    in_rx: mpsc::Receiver<Vec<u8>>,
-    out_tx: mpsc::Sender<Vec<u8>>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let _guard = guard;
-        let (client_io, relay_io) = tokio::io::duplex(64 * 1024);
-        tokio::join!(
-            async move {
-                let _ = handle_http_proxy_io(client_io, route, ap, policy).await;
-            },
-            bridge_ws_io(relay_io, stream_id, in_rx, out_tx),
-        );
-    })
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn absolute_credit_advances_only_after_upstream_writes() {
+        let window = INITIAL_BUFFER as usize;
+        let step = window / 2;
+        // Only half a window can reach the upstream until the test drains it.
+        let (io, mut upstream) = tokio::io::duplex(step);
+        let (tx, rx) = mpsc::channel(window);
+        let (out, mut replies) = mpsc::channel(4);
+        for _ in 0..window {
+            tx.try_send(vec![42]).unwrap();
+        }
+        let bridge = tokio::spawn(bridge_ws_io(io, 7, rx, out, true));
+        for written in [step, window] {
+            let packet = tokio::time::timeout(Duration::from_secs(2), replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let limit = (written + window) as u64;
+            assert_eq!(
+                packet,
+                encode_ws_packet(ws_pkt::CONTINUE, 7, &limit.to_le_bytes())
+            );
+            assert!(replies.try_recv().is_err());
+            let mut bytes = vec![0; step];
+            upstream.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(bytes, vec![42; step]);
+        }
+        drop(tx);
+        bridge.await.unwrap();
+    }
 }

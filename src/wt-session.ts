@@ -19,7 +19,7 @@ import {
   parseServerInfo,
   toError,
   utf8Encode,
-} from "./protocol.js";
+} from "./protocol.ts";
 import type {
   AuthProxyRoute,
   WebTransportConstructor,
@@ -30,7 +30,7 @@ import type {
   WispTcpStreamEvents,
   WispUdpFlow,
   WispUdpFlowEvents,
-} from "./types.js";
+} from "./types.ts";
 
 interface PendingUdpBind {
   resolve: () => void;
@@ -54,6 +54,9 @@ export class WispWebTransportSession implements WispSession {
   bytesTx = 0;
   bytesRx = 0;
 
+  readonly extensions = new Set<number>();
+  private readonly tcpClosers = new Set<(err: Error) => void>();
+  private pendingPackets = 0;
   private readonly transport: WebTransportLike;
   private ctrlWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
   private ctrlReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
@@ -73,6 +76,7 @@ export class WispWebTransportSession implements WispSession {
   static async connect(
     url: string,
     opts: Pick<WispClientOptions, "serverCertificateHashes" | "authToken" | "WebTransportImpl">,
+    signal?: AbortSignal,
   ): Promise<WispWebTransportSession> {
     const WT = opts.WebTransportImpl ?? getGlobalCtor<WebTransportConstructor>("WebTransport");
     if (!WT) {
@@ -83,24 +87,31 @@ export class WispWebTransportSession implements WispSession {
       ? { serverCertificateHashes: opts.serverCertificateHashes }
       : undefined;
     const transport = new WT(url, wtOpts);
-    try {
-      await transport.ready;
-    } catch (err) {
-      const base = toError(err);
-      throw new Error(
-        `WebTransport connection to ${url} failed: ${base.message} (possible causes: UDP/443 blocked, Origin rejected, self-signed serverCertificateHashes / >14d cert, or invalid token)`,
-        { cause: base },
-      );
-    }
-
     const session = new WispWebTransportSession(transport);
+    // ready and closed may both reject during a failed handshake.
+    void transport.closed.then(
+      () => session.handleSessionClosed(null),
+      (err) => session.handleSessionClosed(toError(err)),
+    );
+    const cancel = () => session.close();
+    signal?.addEventListener("abort", cancel, { once: true });
     try {
+      try {
+        await transport.ready;
+      } catch (err) {
+        const base = toError(err);
+        throw new Error(`WebTransport connection to ${url.split(/[?#]/)[0]} failed: ${base.message}`, { cause: base });
+      }
+      if (session.closed) throw new Error("WebTransport closed during handshake");
       await session.handshake(opts.authToken);
+      if (session.closed) throw new Error("WebTransport closed during handshake");
+      return session;
     } catch (err) {
       session.close();
       throw err;
+    } finally {
+      signal?.removeEventListener("abort", cancel);
     }
-    return session;
   }
 
   private async handshake(authToken?: string): Promise<void> {
@@ -110,6 +121,7 @@ export class WispWebTransportSession implements WispSession {
 
     const exts: WispExtension[] = [
       { id: EXT_ID.UDP, data: new Uint8Array(0) },
+      { id: EXT_ID.UDP_DATA, data: new Uint8Array(0) },
       { id: EXT_ID.STREAM_OPEN_CONFIRM, data: new Uint8Array(0) },
     ];
     if (authToken) {
@@ -130,6 +142,7 @@ export class WispWebTransportSession implements WispSession {
       throw new Error(`Expected SERVER_INFO (0x05), got 0x${serverInfoFrame.type.toString(16)}`);
     }
     const info = decodeInfo(serverInfoFrame.payload);
+    for (const ext of info.extensions) this.extensions.add(ext.id);
     const parsedInfo = parseServerInfo(info.extensions);
     this.motd = parsedInfo.motd;
     this.authProxyRoutes = parsedInfo.authProxyRoutes;
@@ -147,10 +160,6 @@ export class WispWebTransportSession implements WispSession {
 
     void this.runControlLoop();
     void this.runDatagramLoop();
-    void this.transport.closed.then(
-      () => this.handleSessionClosed(null),
-      (err) => this.handleSessionClosed(toError(err)),
-    );
   }
 
   private async readControlBytes(len: number): Promise<Uint8Array> {
@@ -220,6 +229,11 @@ export class WispWebTransportSession implements WispSession {
             flowId,
             reason === WISP_CLOSE_REASON.VOLUNTARY ? null : new WispCloseError(reason),
           );
+        } else if (frame.type === CONTROL_MSG.UDP_DATA && this.extensions.has(EXT_ID.UDP_DATA) &&
+                   frame.payload.length >= 4 && frame.payload.length <= 65511) {
+          const id = dataView(frame.payload).getUint32(0, true);
+          this.udpFlows.get(id)?.events.onMessage(frame.payload.subarray(4));
+          this.bytesRx += frame.payload.length;
         } else if (frame.type === CONTROL_MSG.CLOSE) {
           const reason = frame.payload[0] ?? WISP_CLOSE_REASON.UNSPECIFIED;
           this.handleSessionClosed(
@@ -259,6 +273,17 @@ export class WispWebTransportSession implements WispSession {
     }
   }
 
+  openRequest(kind: number, data: Uint8Array, events: WispTcpStreamEvents): WispTcpStream {
+    if (data.length > 65535) throw new RangeError("Request too large");
+    const hdr = new Uint8Array(3 + data.length);
+    hdr[0] = kind;
+    dataView(hdr).setUint16(1, data.length, true);
+    hdr.set(data, 3);
+    const stream = this.openBidiStream(hdr, events);
+    stream.end();
+    return stream;
+  }
+
   openTcpStream(host: string, port: number, events: WispTcpStreamEvents): WispTcpStream {
     return this.openBidiStream(encodeTcpConnectHeader(host, port, 0x01), events);
   }
@@ -270,6 +295,7 @@ export class WispWebTransportSession implements WispSession {
   private openBidiStream(hdr: Uint8Array, events: WispTcpStreamEvents): WispTcpStream {
     let done = false;
     let counted = false;
+    let detached = false;
     let readEnded = false;
     let writeEnded = false;
     let paused = false;
@@ -280,10 +306,14 @@ export class WispWebTransportSession implements WispSession {
     const writeQueue: Uint8Array[] = [];
     let endRequested = false;
     let pumping = false;
+    let connected = false;
 
     const finish = (err: Error | null, silent = false) => {
       if (done) return;
       done = true;
+      this.tcpClosers.delete(finish);
+      writeQueue.length = 0;
+      bufferedBytes = 0;
       if (counted) {
         counted = false;
         this.activeTcpStreams = Math.max(0, this.activeTcpStreams - 1);
@@ -297,21 +327,23 @@ export class WispWebTransportSession implements WispSession {
         if (writer) void writer.abort().catch(() => {});
         if (reader) void reader.cancel().catch(() => {});
       }
-      if (!silent) {
+      if (!silent && !detached) {
         events.onClose(err);
       }
     };
 
+    this.tcpClosers.add(finish);
     const pumpWrites = async () => {
-      if (pumping || !writer) return;
+      if (pumping || !connected || done || !writer) return;
       pumping = true;
       try {
         while (writeQueue.length > 0 && !done) {
           const chunk = writeQueue.shift()!;
           await writer.write(chunk);
+          if (done) return;
           this.bytesTx += chunk.length;
           bufferedBytes = Math.max(0, bufferedBytes - chunk.length);
-          events.onDrain();
+          if (!detached) events.onDrain();
         }
         if (endRequested && !done && !writeEnded) {
           await writer.close();
@@ -330,6 +362,7 @@ export class WispWebTransportSession implements WispSession {
     void (async () => {
       try {
         if (this.closed) {
+          await Promise.resolve(); // Never notify before returning the stream handle.
           throw new Error("WebTransport session is closed");
         }
         const bi = await this.transport.createBidirectionalStream();
@@ -345,6 +378,11 @@ export class WispWebTransportSession implements WispSession {
 
         await writer.write(hdr);
         this.bytesTx += hdr.length;
+        if (hdr[0] === STREAM_KIND.DNS || hdr[0] === STREAM_KIND.ECHO) {
+          // The request is complete. Send FIN before the reply and its FIN can race it.
+          await writer.close();
+          writeEnded = true;
+        }
 
         // Read 2-byte server connect response [status, flags].
         const resp = new Uint8Array(2);
@@ -368,11 +406,9 @@ export class WispWebTransportSession implements WispSession {
           throw new WispCloseError(status);
         }
 
+        if (done) return;
+        connected = true;
         events.onConnect();
-        if (initialData && initialData.length > 0 && !done) {
-          this.bytesRx += initialData.length;
-          events.onData(initialData);
-        }
         void pumpWrites();
 
         while (!done) {
@@ -382,7 +418,14 @@ export class WispWebTransportSession implements WispSession {
             });
             if (done) break;
           }
-          const { value, done: rDone } = await reader.read();
+          const { value, done: rDone } = initialData
+            ? { value: initialData, done: false } : await reader.read();
+          initialData = null;
+          if (done) break;
+          if (paused && value && !rDone) {
+            initialData = value;
+            continue;
+          }
           if (rDone) {
             readEnded = true;
             events.onEnd();
@@ -403,8 +446,8 @@ export class WispWebTransportSession implements WispSession {
 
     return {
       write(data: Uint8Array) {
-        if (done || endRequested) return;
-        const copy = data.slice();
+        if (done || endRequested || !data.length) return;
+        const copy = new Uint8Array(data);
         writeQueue.push(copy);
         bufferedBytes += copy.length;
         void pumpWrites();
@@ -416,6 +459,12 @@ export class WispWebTransportSession implements WispSession {
       },
       destroy() {
         if (done) return;
+        // unkernel releases the handle as soon as both TCP FINs are acknowledged.
+        // The QUIC writer can still be flushing the guest's last DATA and FIN.
+        if (readEnded && endRequested) {
+          detached = true;
+          return;
+        }
         finish(null, true);
       },
       pause() {
@@ -438,6 +487,7 @@ export class WispWebTransportSession implements WispSession {
 
   openUdpFlow(host: string, port: number, events: WispUdpFlowEvents): WispUdpFlow {
     const flowId = this.nextFlowId++;
+    if (flowId >= 1 << 30) throw new RangeError("Flow ID exhausted");
     const entry: ActiveUdpFlow = { events, closed: false };
     this.udpFlows.set(flowId, entry);
     this.activeUdpFlows++;
@@ -447,38 +497,47 @@ export class WispWebTransportSession implements WispSession {
 
     const prefix = encodeVarint(flowId);
     const sendRaw = (data: Uint8Array) => {
-      if (entry.closed || this.closed) return;
-      const maxPayload = (this.maxDatagramSize ?? 1200) - prefix.length;
-      if (data.length > maxPayload) {
-        return;
+      if (entry.closed || this.closed || data.length > 65507 || this.pendingPackets >= 64) return;
+      let write: Promise<void>;
+      if (data.length + prefix.length > (this.maxDatagramSize ?? 1200)) {
+        if (!this.extensions.has(EXT_ID.UDP_DATA) || !this.ctrlWriter) return;
+        const payload = new Uint8Array(data.length + 4);
+        dataView(payload).setUint32(0, flowId, true);
+        payload.set(data, 4);
+        write = this.ctrlWriter.write(encodeControlFrame(CONTROL_MSG.UDP_DATA, payload));
+      } else {
+        const pkt = new Uint8Array(prefix.length + data.length);
+        pkt.set(prefix);
+        pkt.set(data, prefix.length);
+        this.dgramWriter ??= this.transport.datagrams.writable.getWriter();
+        write = this.dgramWriter.write(pkt);
       }
-      const pkt = new Uint8Array(prefix.length + data.length);
-      pkt.set(prefix, 0);
-      pkt.set(data, prefix.length);
-      if (!this.dgramWriter) {
-        this.dgramWriter = this.transport.datagrams.writable.getWriter();
-      }
-      this.bytesTx += pkt.length;
-      void this.dgramWriter.write(pkt).catch(() => {});
+      this.bytesTx += data.length;
+      this.pendingPackets++;
+      void write.catch(() => {}).finally(() => { this.pendingPackets--; });
     };
 
     void (async () => {
+      const timer = setTimeout(() => {
+        this.closeUdpFlow(flowId, new Error("UDP bind timed out"));
+        this.sendUdpClose(flowId);
+      }, 10000);
       try {
-        if (!this.ctrlWriter) throw new Error("Control stream closed");
-        const bindPromise = new Promise<void>((resolve, reject) => {
+        if (this.closed || !this.ctrlWriter) throw new Error("Control stream closed");
+        const bind = encodeControlFrame(CONTROL_MSG.UDP_BIND, encodeUdpBindPayload(flowId, host, port));
+        const bound = new Promise<void>((resolve, reject) => {
           this.pendingUdpBinds.set(flowId, { resolve, reject });
         });
-        await this.ctrlWriter.write(
-          encodeControlFrame(CONTROL_MSG.UDP_BIND, encodeUdpBindPayload(flowId, host, port)),
-        );
-        await bindPromise;
+        await Promise.all([bound, this.ctrlWriter.write(bind)]);
+        if (entry.closed) return;
         ready = true;
         events.onOpen?.();
-        while (queued.length > 0 && !entry.closed) {
-          sendRaw(queued.shift()!);
-        }
+        for (const data of queued) sendRaw(data);
       } catch (err) {
         this.closeUdpFlow(flowId, toError(err));
+      } finally {
+        clearTimeout(timer);
+        queued.length = 0;
       }
     })();
 
@@ -487,29 +546,31 @@ export class WispWebTransportSession implements WispSession {
       send(data: Uint8Array) {
         if (entry.closed) return;
         if (!ready) {
-          queued.push(data.slice());
+          if (queued.length < 64 && data.length <= 65507) queued.push(new Uint8Array(data));
           return;
         }
         sendRaw(data);
       },
       close: () => {
         if (entry.closed) return;
-        this.pendingUdpBinds.delete(flowId);
-        queued.length = 0;
         this.closeUdpFlow(flowId, null);
-        if (this.ctrlWriter && !this.closed) {
-          void this.ctrlWriter
-            .write(encodeControlFrame(CONTROL_MSG.UDP_CLOSE, encodeUdpClosePayload(flowId)))
-            .catch(() => {});
-        }
+        this.sendUdpClose(flowId);
       },
     };
+  }
+
+  private sendUdpClose(flowId: number): void {
+    if (this.ctrlWriter && !this.closed) {
+      void this.ctrlWriter.write(encodeControlFrame(CONTROL_MSG.UDP_CLOSE, encodeUdpClosePayload(flowId))).catch(() => {});
+    }
   }
 
   private closeUdpFlow(flowId: number, err: Error | null): void {
     const flow = this.udpFlows.get(flowId);
     if (!flow || flow.closed) return;
     flow.closed = true;
+    this.pendingUdpBinds.get(flowId)?.reject(err ?? new Error("Flow closed"));
+    this.pendingUdpBinds.delete(flowId);
     this.udpFlows.delete(flowId);
     this.activeUdpFlows = Math.max(0, this.activeUdpFlows - 1);
     flow.events.onClose(err);
@@ -517,11 +578,6 @@ export class WispWebTransportSession implements WispSession {
 
   close(): void {
     this.handleSessionClosed(null);
-    try {
-      this.transport.close({ closeCode: 0, reason: "client closed" });
-    } catch {
-      // Ignore already-closed transport.
-    }
   }
 
   onClosed(cb: (err: Error | null) => void): void {
@@ -536,6 +592,8 @@ export class WispWebTransportSession implements WispSession {
     if (this.closed) return;
     this.closed = true;
     this.closeError = err;
+    try { this.transport.close({ closeCode: 0, reason: "session closed" }); } catch {}
+    for (const finish of this.tcpClosers) finish(err ?? new Error("Session closed"));
     for (const [, pending] of this.pendingUdpBinds) {
       pending.reject(err ?? new Error("Session closed"));
     }

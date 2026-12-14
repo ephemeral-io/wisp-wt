@@ -18,6 +18,9 @@ pub struct SecurityPolicyInner {
     pub allow_any_origin: bool,
     pub auth_token: Option<String>,
     pub allow_loopback: bool,
+    pub dns_servers: Vec<SocketAddr>,
+    pub icmp_echo: bool,
+    pub echo_slots: Arc<tokio::sync::Semaphore>,
     pub block_hosts: Vec<String>,
     pub allow_hosts: Vec<String>,
     pub max_sessions_per_ip: usize,
@@ -119,6 +122,9 @@ impl SecurityPolicy {
                 allow_any_origin: cfg.allow_any_origin,
                 auth_token: cfg.auth_token.clone(),
                 allow_loopback: cfg.allow_loopback,
+                dns_servers: cfg.dns_servers.clone(),
+                icmp_echo: cfg.icmp_echo,
+                echo_slots: Arc::new(tokio::sync::Semaphore::new(32)),
                 block_hosts: cfg
                     .block_hosts
                     .iter()
@@ -248,15 +254,9 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 pub fn extract_query_token(path_and_query: &str) -> Option<String> {
     let (_, query) = path_and_query.split_once('?')?;
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == "token"
-            && !v.is_empty()
-        {
-            return Some(v.to_string());
-        }
-    }
-    None
+    form_urlencoded::parse(query.as_bytes())
+        .find(|(key, value)| key == "token" && !value.is_empty())
+        .map(|(_, value)| value.into_owned())
 }
 
 pub fn extract_bearer_header(header_val: &str) -> Option<&str> {
@@ -289,10 +289,11 @@ pub async fn connect_tcp(
     policy: &SecurityPolicy,
     timeout: Duration,
 ) -> std::result::Result<TcpStream, u8> {
+    let deadline = tokio::time::Instant::now() + timeout;
     let addrs = resolve_and_check_target(host, port, policy).await?;
     let mut last_err = close_reason::UNREACHABLE;
     for addr in addrs {
-        match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
+        match tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(e)) => {
                 last_err = if e.kind() == std::io::ErrorKind::ConnectionRefused {
@@ -314,7 +315,9 @@ pub async fn connect_udp(
     port: u16,
     policy: &SecurityPolicy,
 ) -> std::result::Result<UdpSocket, u8> {
-    let addrs = resolve_and_check_target(host, port, policy).await?;
+    let mut addrs = resolve_and_check_target(host, port, policy).await?;
+    // UDP connect cannot tell us whether an IPv6 endpoint is actually listening.
+    addrs.sort_by_key(SocketAddr::is_ipv6);
     let mut last_err = close_reason::UNREACHABLE;
     for addr in addrs {
         let bind_addr: SocketAddr = if addr.is_ipv4() {

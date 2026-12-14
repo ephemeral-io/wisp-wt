@@ -92,6 +92,18 @@ pub struct RelayConfig {
     #[arg(long, default_value_t = 16.0)]
     pub sessions_burst: f64,
 
+    /// Upstream DNS resolver socket addresses (repeatable). Omit to disable raw DNS.
+    #[arg(long = "dns-server", env = "WISP_DNS_SERVERS", value_delimiter = ',')]
+    pub dns_servers: Vec<SocketAddr>,
+
+    /// Enable IPv4 ICMP echo using the system ping executable.
+    #[arg(long, env = "WISP_ICMP_ECHO")]
+    pub icmp_echo: bool,
+
+    /// Report bound ports and certificate hash on stdout, exit on stdin EOF.
+    #[arg(long)]
+    pub stdio: bool,
+
     /// Optional Message of the Day sent in Wisp v2 INFO extension 0x04
     #[arg(long, env = "WISP_MOTD")]
     pub motd: Option<String>,
@@ -100,7 +112,7 @@ pub struct RelayConfig {
     #[arg(long, env = "WISP_AUTH_PROXY_CONFIG")]
     pub auth_proxy_config: Option<PathBuf>,
 
-    /// Disable raw TCP (0x01) streams when operating as an auth-proxy-only relay
+    /// Disable TCP, UDP, DNS and ICMP when operating as an auth-proxy-only relay
     #[arg(long, env = "WISP_DISABLE_RAW_TCP", default_value_t = false)]
     pub disable_raw_tcp: bool,
 
@@ -149,6 +161,9 @@ impl Default for RelayConfig {
             streams_burst: 128.0,
             sessions_per_sec: 8.0,
             sessions_burst: 16.0,
+            dns_servers: Vec::new(),
+            icmp_echo: false,
+            stdio: false,
             motd: None,
             auth_proxy_config: None,
             disable_raw_tcp: false,

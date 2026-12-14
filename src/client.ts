@@ -1,4 +1,4 @@
-import { getGlobalCtor, toError, WISP_CLOSE_REASON, WispCloseError } from "./protocol.js";
+import { getGlobalCtor, toError, WISP_CLOSE_REASON, WispCloseError } from "./protocol.ts";
 import type {
   WebTransportConstructor,
   WispClientOptions,
@@ -11,9 +11,9 @@ import type {
   WispTransportMode,
   WispUdpFlow,
   WispUdpFlowEvents,
-} from "./types.js";
-import { WispWebSocketSession } from "./ws-session.js";
-import { WispWebTransportSession } from "./wt-session.js";
+} from "./types.ts";
+import { WispWebSocketSession } from "./ws-session.ts";
+import { WispWebTransportSession } from "./wt-session.ts";
 
 const DEFAULT_FALLBACK_DELAY_MS = 1500;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
@@ -59,6 +59,7 @@ export class WispClient {
   private handshakeMs: number | null = null;
   private udpBlockedUntil = 0;
   private generation = 0;
+  private handshake: AbortController | null = null;
 
   constructor(opts: WispClientOptions) {
     this.opts = normalizeClientOptions(opts);
@@ -72,7 +73,12 @@ export class WispClient {
   }
 
   updateOptions(patch: Partial<WispClientOptions>): void {
-    this.opts = normalizeClientOptions({ ...this.opts, ...patch });
+    const previous = { ...this.opts };
+    if (patch.url !== undefined) {
+      delete previous.wtUrl;
+      delete previous.wsUrl;
+    }
+    this.opts = normalizeClientOptions({ ...previous, ...patch });
     this.udpBlockedUntil = 0;
     this.close();
   }
@@ -103,14 +109,14 @@ export class WispClient {
 
     const gen = this.generation;
     this.status = "connecting";
-    this.emitState();
-
-    this.connectPromise = this.establishSession().then(
+    const handshake = this.handshake = new AbortController();
+    const promise = this.connectPromise = this.establishSession(handshake.signal).then(
       (sess) => {
         if (gen !== this.generation) {
           sess.close();
           throw new Error("WispClient closed during connect");
         }
+        this.handshake = null;
         this.session = sess;
         this.status = "connected";
         this.transport = sess.kind;
@@ -128,13 +134,15 @@ export class WispClient {
       (err) => {
         if (gen === this.generation) {
           this.connectPromise = null;
+          this.handshake = null;
           this.status = "error";
           this.emitState();
         }
         throw err;
       },
     );
-    return this.connectPromise;
+    this.emitState();
+    return promise;
   }
 
   openTcpStream(host: string, port: number, events: WispTcpStreamEvents): WispTcpStream {
@@ -159,32 +167,29 @@ export class WispClient {
     let paused = false;
     const pendingWrites: Uint8Array[] = [];
 
-    void this.connect().then(
-      (sess) => {
-        if (destroyed) return;
-        inner = openOnSession(sess);
-        if (paused) inner.pause();
-        for (const chunk of pendingWrites) {
-          inner.write(chunk);
-        }
-        pendingWrites.length = 0;
-        if (ended) inner.end();
-      },
-      (err) => {
-        if (!destroyed) {
-          destroyed = true;
-          events.onClose(toError(err));
-        }
-      },
-    );
+    void this.connect().then((sess) => {
+      if (destroyed) return;
+      inner = openOnSession(sess);
+      if (paused) inner.pause();
+      for (const chunk of pendingWrites) {
+        inner.write(chunk);
+      }
+      pendingWrites.length = 0;
+      if (ended) inner.end();
+    }).catch((err) => {
+      if (!destroyed) {
+        destroyed = true;
+        events.onClose(toError(err));
+      }
+    });
 
     return {
       write(data: Uint8Array) {
-        if (destroyed) return;
+        if (destroyed || ended || !data.length) return;
         if (inner) {
           inner.write(data);
         } else {
-          pendingWrites.push(data.slice());
+          pendingWrites.push(new Uint8Array(data));
         }
       },
       end() {
@@ -224,20 +229,17 @@ export class WispClient {
     let closed = false;
     const pending: Uint8Array[] = [];
 
-    void this.connect().then(
-      (sess) => {
-        if (closed) return;
-        inner = sess.openUdpFlow(host, port, events);
-        for (const d of pending) inner.send(d);
-        pending.length = 0;
-      },
-      (err) => {
-        if (!closed) {
-          closed = true;
-          events.onClose(toError(err));
-        }
-      },
-    );
+    void this.connect().then((sess) => {
+      if (closed) return;
+      inner = sess.openUdpFlow(host, port, events);
+      for (const d of pending) inner.send(d);
+      pending.length = 0;
+    }).catch((err) => {
+      if (!closed) {
+        closed = true;
+        events.onClose(toError(err));
+      }
+    });
 
     return {
       get flowId() {
@@ -246,7 +248,7 @@ export class WispClient {
       send(data: Uint8Array) {
         if (closed) return;
         if (inner) inner.send(data);
-        else pending.push(data.slice());
+        else if (pending.length < 64 && data.length <= 65507) pending.push(new Uint8Array(data));
       },
       close() {
         if (closed) return;
@@ -259,6 +261,8 @@ export class WispClient {
 
   close(): void {
     this.generation += 1;
+    this.handshake?.abort();
+    this.handshake = null;
     const s = this.session;
     this.session = null;
     this.connectPromise = null;
@@ -280,222 +284,96 @@ export class WispClient {
     return getGlobalCtor<WebTransportConstructor>("WebTransport") !== undefined;
   }
 
-  private async establishSession(): Promise<WispSession> {
+  protected async establishSession(signal: AbortSignal): Promise<WispSession> {
     const t0 = performance.now();
-    const mode = this.opts.mode ?? "auto";
-    const wtUrl = this.opts.wtUrl;
+    const opts = this.opts;
+    const mode = opts.mode ?? "auto";
+    const wtUrl = opts.wtUrl;
     const wsUrl = this.resolveWsUrl();
-    const log = this.opts.log ?? (() => {});
-    const timeoutMs = this.opts.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
-    const fallbackDelayMs = this.opts.fallbackDelayMs ?? DEFAULT_FALLBACK_DELAY_MS;
-    const udpCacheMs = this.opts.udpBlockedCacheMs ?? DEFAULT_UDP_BLOCKED_CACHE_MS;
+    const timeout = opts.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+    const delay = mode === "race" ? 0 : opts.fallbackDelayMs ?? DEFAULT_FALLBACK_DELAY_MS;
+    const cached = mode === "auto" && Date.now() < this.udpBlockedUntil && wsUrl;
+    const wsOnly = mode === "websocket-only" || (mode !== "webtransport-only" &&
+      (!this.hasWebTransport() || !wtUrl || cached));
+    const wtOnly = mode === "webtransport-only" || !wsUrl;
+    const attempts = new AbortController();
 
-    const connectWt = () => {
-      if (!wtUrl) return Promise.reject(new Error("wtUrl not configured"));
-      return WispWebTransportSession.connect(wtUrl, this.opts);
-    };
-    const connectWs = () => {
-      if (!wsUrl) return Promise.reject(new Error("wsUrl not configured"));
-      return WispWebSocketSession.connect(wsUrl, this.opts);
-    };
-
-    const connectSingle = async (
-      fn: () => Promise<WispSession>,
-      timeoutLabel: string,
-      reason: string | null,
-      logMsg?: (ms: number) => string,
-    ): Promise<WispSession> => {
-      this.fallbackReason = reason;
-      const s = await withTimeout(fn(), timeoutMs, timeoutLabel);
-      this.handshakeMs = Math.round(performance.now() - t0);
-      if (logMsg) log(logMsg(this.handshakeMs));
-      return s;
-    };
-
-    if (mode === "websocket-only") {
-      return connectSingle(
-        connectWs,
-        "WebSocket handshake timed out",
-        "forced websocket-only",
-        (ms) => `[wisp-wt] connected via WebSocket (${ms} ms)`,
-      );
-    }
-
-    if (mode === "webtransport-only") {
-      return connectSingle(
-        connectWt,
-        "WebTransport handshake timed out",
-        null,
-        (ms) => `[wisp-wt] connected via HTTP/3 WebTransport (${ms} ms)`,
-      );
-    }
-
-    if (!this.hasWebTransport() || !wtUrl) {
-      const reason = !wtUrl ? "no wtUrl configured" : "WebTransport unsupported";
-      return connectSingle(
-        connectWs,
-        "WebSocket handshake timed out",
-        reason,
-        (ms) => `[wisp-wt] fallback to WebSocket (${reason}, ${ms} ms)`,
-      );
-    }
-
-    if (mode === "auto" && Date.now() < this.udpBlockedUntil && wsUrl) {
-      return connectSingle(connectWs, "WebSocket handshake timed out", "cached UDP/443 blocked");
-    }
-
-    // Happy-Eyeballs / Race between WebTransport and WebSocket.
-    const delay = mode === "race" ? 0 : fallbackDelayMs;
-    return await new Promise<WispSession>((resolve, reject) => {
+    return new Promise<WispSession>((resolve, reject) => {
       let settled = false;
-      let wtSession: WispSession | null = null;
-      let wsSession: WispSession | null = null;
-      let wtErr: Error | null = null;
-      let wsErr: Error | null = null;
+      let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+      let wtError: Error | undefined;
+      let wsError: Error | undefined;
       let wsStarted = false;
-
-      const finishWin = (winner: WispSession, loser: WispSession | null, reason: string | null) => {
-        if (settled) {
-          winner.close();
-          return;
-        }
+      const stop = () => {
         settled = true;
         clearTimeout(fallbackTimer);
-        clearTimeout(overallTimer);
-        loser?.close();
+        clearTimeout(timer);
+        signal.removeEventListener("abort", cancel);
+        // Each transport removes its abort listener once the handshake succeeds.
+        attempts.abort();
+      };
+      const fail = (error: Error) => {
+        if (settled) return;
+        stop();
+        reject(error);
+      };
+      const cancel = () => fail(new Error("WispClient closed during connect"));
+      const timer = setTimeout(() => fail(new Error(`Wisp handshake timed out after ${timeout}ms`)), timeout);
+      signal.addEventListener("abort", cancel, { once: true });
+
+      const win = (session: WispSession, reason: string | null) => {
+        if (settled) return session.close();
+        stop();
         this.fallbackReason = reason;
         this.handshakeMs = Math.round(performance.now() - t0);
-        if (winner.kind === "websocket") {
-          this.udpBlockedUntil = Date.now() + udpCacheMs;
-          log(
-            `[wisp-wt] fallback to WebSocket (${reason ?? "WT slower/failed"}, ${this.handshakeMs} ms)`,
-          );
-        } else {
-          log(`[wisp-wt] connected via HTTP/3 WebTransport (${this.handshakeMs} ms)`);
+        if (session.kind === "websocket" && !wsOnly) {
+          this.udpBlockedUntil = Date.now() + (opts.udpBlockedCacheMs ?? DEFAULT_UDP_BLOCKED_CACHE_MS);
         }
-        resolve(winner);
+        resolve(session);
+        opts.log?.(`[wisp-wt] connected via ${session.kind} (${this.handshakeMs} ms)`);
       };
 
-      const checkBothFailed = () => {
-        if (!settled && wtErr && (wsErr || !wsUrl)) {
-          settled = true;
-          clearTimeout(fallbackTimer);
-          clearTimeout(overallTimer);
-          if (wsErr) {
-            reject(
-              new AggregateError(
-                [wtErr, wsErr],
-                `Both WebTransport (${wtErr.message}) and WebSocket (${wsErr.message}) failed`,
-              ),
-            );
-          } else {
-            reject(wtErr);
-          }
-        }
+      const checkFailed = () => {
+        if (wtError && wsError) fail(new AggregateError([wtError, wsError], "Both Wisp transports failed"));
       };
-
       const startWs = (reason: string) => {
-        if (wsStarted || settled || !wsUrl) return;
+        if (settled || wsStarted) return;
         wsStarted = true;
-        connectWs().then(
-          (s) => {
-            wsSession = s;
-            finishWin(s, wtSession, reason);
-          },
-          (e) => {
-            wsErr = toError(e);
-            checkBothFailed();
+        if (!wsUrl) return fail(new Error("wsUrl not configured"));
+        WispWebSocketSession.connect(wsUrl, opts, attempts.signal).then(
+          (session) => win(session, reason),
+          (err) => {
+            wsError = toError(err);
+            if (wsOnly) fail(wsError);
+            else checkFailed();
           },
         );
       };
 
-      const fallbackTimer = setTimeout(() => {
-        startWs(`WebTransport exceeded ${delay}ms head-start`);
-      }, delay);
-
-      const overallTimer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(fallbackTimer);
-        wtSession?.close();
-        wsSession?.close();
-        const details = [
-          wtErr ? `wt: ${wtErr.message}` : null,
-          wsErr ? `ws: ${wsErr.message}` : null,
-        ]
-          .filter(Boolean)
-          .join("; ");
-        reject(
-          new Error(
-            `Wisp handshake timed out after ${timeoutMs}ms${details ? ` (${details})` : ""}`,
-          ),
-        );
-      }, timeoutMs);
-
-      connectWt().then(
-        (s) => {
-          wtSession = s;
-          finishWin(s, wsSession, null);
-        },
-        (e) => {
-          wtErr = toError(e);
-          const closeErr =
-            wtErr instanceof WispCloseError
-              ? wtErr
-              : wtErr.cause instanceof WispCloseError
-                ? wtErr.cause
-                : null;
-          if (
-            closeErr &&
-            (closeErr.reason === WISP_CLOSE_REASON.AUTH_REQUIRED ||
-              closeErr.reason === WISP_CLOSE_REASON.AUTH_INVALID_PASSWORD)
-          ) {
-            if (!settled) {
-              settled = true;
-              clearTimeout(fallbackTimer);
-              clearTimeout(overallTimer);
-              wsSession?.close();
-              reject(wtErr);
-            }
-            return;
+      if (wsOnly) {
+        startWs(mode === "websocket-only" ? "forced websocket-only" :
+          cached ? "cached UDP/443 blocked" : !wtUrl ? "no wtUrl configured" : "WebTransport unsupported");
+        return;
+      }
+      if (!wtUrl) return fail(new Error("wtUrl not configured"));
+      if (!wtOnly) {
+        fallbackTimer = setTimeout(() => startWs(`WebTransport exceeded ${delay}ms head-start`), delay);
+      }
+      WispWebTransportSession.connect(wtUrl, opts, attempts.signal).then(
+        (session) => win(session, null),
+        (err) => {
+          if (settled) return;
+          wtError = toError(err);
+          const close = wtError instanceof WispCloseError ? wtError : wtError.cause;
+          if (wtOnly || (close instanceof WispCloseError &&
+            (close.reason === WISP_CLOSE_REASON.AUTH_REQUIRED ||
+             close.reason === WISP_CLOSE_REASON.AUTH_INVALID_PASSWORD))) {
+            return fail(wtError);
           }
-          if (!wsStarted && wsUrl) {
-            clearTimeout(fallbackTimer);
-            startWs(`WebTransport failed: ${wtErr.message}`);
-          } else {
-            checkBothFailed();
-          }
+          startWs(`WebTransport failed: ${wtError.message}`);
+          checkFailed();
         },
       );
     });
   }
-}
-
-function withTimeout<T extends { close?: () => void }>(
-  promise: Promise<T>,
-  ms: number,
-  message: string,
-): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      reject(new Error(message));
-    }, ms);
-    promise.then(
-      (v) => {
-        clearTimeout(timer);
-        if (timedOut) {
-          v.close?.();
-          return;
-        }
-        resolve(v);
-      },
-      (e) => {
-        clearTimeout(timer);
-        if (timedOut) return;
-        reject(e);
-      },
-    );
-  });
 }

@@ -125,6 +125,13 @@ impl AuthProxy {
         for (idx, mut p) in cfg.principals.into_iter().enumerate() {
             p.token = expand_env_vars(&p.token)
                 .with_context(|| format!("Failed to expand token for principal #{idx}"))?;
+            if p.token.is_empty()
+                || principals
+                    .iter()
+                    .any(|other: &PrincipalConfig| other.token == p.token)
+            {
+                bail!("Empty or duplicate auth proxy token for principal #{idx}");
+            }
             for route_id in &p.allowed_routes {
                 if !routes.contains_key(route_id) {
                     bail!(
@@ -417,7 +424,7 @@ async fn proxy_single_request(
         }
     };
 
-    let body_bytes = match body.collect().await {
+    let body_bytes = match http_body_util::Limited::new(body, 16 << 20).collect().await {
         Ok(c) => c.to_bytes(),
         Err(_) => return simple_response(StatusCode::BAD_REQUEST, "Failed to read request body"),
     };
@@ -523,6 +530,10 @@ where
     });
     let resp = tokio::time::timeout(UPSTREAM_TIMEOUT, sender.send_request(req)).await??;
     let (parts, body) = resp.into_parts();
-    let bytes = body.collect().await?.to_bytes();
+    let bytes = http_body_util::Limited::new(body, 32 << 20)
+        .collect()
+        .await
+        .map_err(anyhow::Error::from_boxed)?
+        .to_bytes();
     Ok(Response::from_parts(parts, Full::new(bytes)))
 }

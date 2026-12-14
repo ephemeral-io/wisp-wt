@@ -88,6 +88,8 @@ const net = wispWtBackend({
 const vm = await createKernel({ net });
 ```
 
+The relay forwards UDP by default. Pass `--dns-server 127.0.0.53:53` (repeatable, use your resolver's address) to enable DNS with TCP retry on truncation. Pass `--icmp-echo` to enable IPv4 echo through the system `ping`. Both transports advertise these services to the adapter. With `--disable-raw-tcp`, only authorized HTTP proxy routes are available.
+
 Inside the guest VM, any Secretless Auth Proxy routes advertised by the relay (e.g. `github.wisp.internal`) are automatically mapped via internal DNS (`198.18.0.0/15`), so `curl http://github.wisp.internal/user` works with zero secrets in guest RAM.
 
 ---

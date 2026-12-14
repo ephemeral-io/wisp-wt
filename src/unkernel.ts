@@ -1,5 +1,6 @@
-import { WispClient } from "./client.js";
-import type { WispClientOptions, WispSessionSnapshot, WispTransportMode } from "./types.js";
+import { EXT_ID, utf8Encode } from "./protocol.ts";
+import { WispClient } from "./client.ts";
+import type { WispClientOptions, WispSession, WispSessionSnapshot, WispTransportMode, WispUdpFlowEvents } from "./types.ts";
 
 /** Structural match for unkernel's NetConnectionEvents (js/core/net.ts). */
 export interface UnkernelNetConnectionEvents {
@@ -26,6 +27,9 @@ export interface UnkernelNetBackend {
     addr: { host: string; port: number },
     ev: UnkernelNetConnectionEvents,
   ): UnkernelNetConnection;
+  udp(addr: { host: string; port: number }, ev: WispUdpFlowEvents): { send(data: Uint8Array): void; close(): void };
+  resolve(query: Uint8Array): Promise<Uint8Array | null>;
+  ping(host: string, timeoutMs: number): Promise<boolean>;
   lookup(name: string): Promise<string[]>;
   close?(): void;
 }
@@ -58,18 +62,29 @@ const ip4 = (s: string) => s.split(".").reduce((a, b) => ((a << 8) | Number(b)) 
  * const netWithAuth = wispWtBackend({ url: "https://relay.example.com/", authToken: "secret" });
  * ```
  */
-export function wispWtBackend(options: WispClientOptions | string): WispWtBackend {
-  const normalizedOptions: WispClientOptions =
-    typeof options === "string" ? { url: options } : options;
-  const client = new WispClient(normalizedOptions);
+export function wispWtBackend(options: WispClientOptions | string | WispClient): WispWtBackend {
+  const client = options instanceof WispClient ? options :
+    new WispClient(typeof options === "string" ? { url: options } : options);
   const nameToIp = new Map<string, number>();
   const ipToName = new Map<number, string>();
   let nextFake = 1;
 
+  const touch = (name: string, ip: number) => {
+    nameToIp.delete(name);
+    nameToIp.set(name, ip);
+  };
+  const target = (host: string) => {
+    if (!isIPv4(host)) return host.toLowerCase();
+    const ip = ip4(host);
+    const name = ipToName.get(ip);
+    if (name) touch(name, ip);
+    return name ?? host;
+  };
+
   return {
     client,
     connect({ host, port }, ev): UnkernelNetConnection {
-      const resolvedHost = isIPv4(host) ? (ipToName.get(ip4(host)) ?? host) : host.toLowerCase();
+      const resolvedHost = target(host);
       return client.openStreamWithConnect((sess) => {
         const proxyRoute = sess.authProxyRoutes.find(
           (r) => r.virtualHost?.toLowerCase() === resolvedHost,
@@ -79,6 +94,31 @@ export function wispWtBackend(options: WispClientOptions | string): WispWtBacken
         }
         return sess.openTcpStream(resolvedHost, port, ev);
       }, ev);
+    },
+    udp({ host, port }, ev) {
+      let closed = false;
+      const flow = client.openUdpFlow(target(host), port, {
+        onMessage: (data) => { if (!closed) ev.onMessage(data); },
+        onClose: (err) => { if (!closed) ev.onClose(err); },
+      });
+      return {
+        send: (data) => { if (!closed) flow.send(data); },
+        close() { closed = true; flow.close(); },
+      };
+    },
+    async resolve(query) {
+      const session = await client.connect().catch(() => null);
+      if (!session?.extensions.has(EXT_ID.DNS)) return null;
+      // Virtual auth-proxy hosts need synthetic addresses for dispatch by name.
+      if (session.authProxyRoutes.some((route) => route.virtualHost?.toLowerCase() === questionName(query))) return null;
+      return request(session, EXT_ID.DNS, query, 10000);
+    },
+    async ping(host, timeoutMs) {
+      const session = await client.connect().catch(() => null);
+      if (!session?.extensions.has(EXT_ID.ECHO)) {
+        throw Object.assign(new Error("Relay does not support ICMP echo"), { code: "ENOTSUP" });
+      }
+      return request(session, EXT_ID.ECHO, utf8Encode(target(host)), timeoutMs).then(() => true, () => false);
     },
     lookup(name: string): Promise<string[]> {
       const normalized = name.trim().toLowerCase();
@@ -90,16 +130,15 @@ export function wispWtBackend(options: WispClientOptions | string): WispWtBacken
       }
       let ip = nameToIp.get(normalized);
       if (ip === undefined) {
-        const offset = ((nextFake - 1) % (FAKE_SIZE - 1)) + 1;
-        nextFake++;
-        ip = (FAKE_BASE + offset) >>> 0;
-        const old = ipToName.get(ip);
-        if (old !== undefined) {
+        if (nextFake < FAKE_SIZE) ip = (FAKE_BASE + nextFake++) >>> 0;
+        else {
+          const [old, oldIp] = nameToIp.entries().next().value!;
           nameToIp.delete(old);
+          ip = oldIp;
         }
-        nameToIp.set(normalized, ip);
         ipToName.set(ip, normalized);
       }
+      touch(normalized, ip);
       return Promise.resolve([`${ip >>> 24}.${(ip >>> 16) & 255}.${(ip >>> 8) & 255}.${ip & 255}`]);
     },
     stats() {
@@ -112,4 +151,52 @@ export function wispWtBackend(options: WispClientOptions | string): WispWtBacken
       client.close();
     },
   };
+}
+
+// WT responses can be split at any byte. Only FIN completes a successful response.
+function request(session: WispSession, kind: number, data: Uint8Array, timeoutMs: number): Promise<Uint8Array> {
+  return new Promise((resolve, reject) => {
+    const chunks: Uint8Array[] = [];
+    let length = 0;
+    const stream = session.openRequest(kind, data, {
+      onConnect() {},
+      onDrain() {},
+      onData(chunk) {
+        length += chunk.length;
+        if (length > 65535) {
+          clearTimeout(timer);
+          stream.destroy();
+          reject(new Error("Oversized relay response"));
+        } else chunks.push(chunk);
+      },
+      onEnd() {
+        clearTimeout(timer);
+        if (kind === EXT_ID.DNS && length < 12) return reject(new Error("Incomplete DNS answer"));
+        const answer = new Uint8Array(length);
+        let off = 0;
+        for (const chunk of chunks) { answer.set(chunk, off); off += chunk.length; }
+        resolve(answer);
+      },
+      onClose(error) {
+        clearTimeout(timer);
+        reject(error ?? new Error("Relay closed before response"));
+      },
+    });
+    const timer = setTimeout(() => {
+      stream.destroy();
+      reject(new Error("Relay request timed out"));
+    }, timeoutMs);
+  });
+}
+
+function questionName(query: Uint8Array): string | undefined {
+  const labels = [];
+  let offset = 12;
+  while (offset < query.length) {
+    const n = query[offset++]!;
+    if (!n) return labels.join(".").toLowerCase();
+    if (n > 63 || offset + n > query.length) break;
+    labels.push(String.fromCharCode(...query.subarray(offset, offset + n)));
+    offset += n;
+  }
 }

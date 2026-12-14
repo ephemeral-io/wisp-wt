@@ -14,7 +14,8 @@ import {
   parseServerInfo,
   toError,
   utf8Encode,
-} from "./protocol.js";
+  utf8Decode,
+} from "./protocol.ts";
 import type {
   AuthProxyRoute,
   WebSocketConstructor,
@@ -25,13 +26,14 @@ import type {
   WispTcpStreamEvents,
   WispUdpFlow,
   WispUdpFlowEvents,
-} from "./types.js";
+} from "./types.ts";
 
 const MAX_PACKET = 64 * 1024;
 
 interface WsStreamState {
   isUdp: boolean;
-  credit: number;
+  limit: number;
+  sent: number;
   out: Uint8Array[];
   outBytes: number;
   done: boolean;
@@ -53,6 +55,7 @@ export class WispWebSocketSession implements WispSession {
   bytesTx = 0;
   bytesRx = 0;
 
+  readonly extensions: Set<number>;
   private readonly ws: WebSocketLike;
   private initialCredit: number;
   private nextId = 1;
@@ -64,9 +67,11 @@ export class WispWebSocketSession implements WispSession {
   private constructor(
     ws: WebSocketLike,
     initialCredit: number,
+    extensions: Set<number>,
     motd: string | null,
     authProxyRoutes: AuthProxyRoute[],
   ) {
+    this.extensions = extensions;
     this.ws = ws;
     this.initialCredit = initialCredit;
     this.motd = motd;
@@ -85,6 +90,7 @@ export class WispWebSocketSession implements WispSession {
   static connect(
     url: string,
     opts: Pick<WispClientOptions, "authToken" | "wispVersion" | "WebSocketImpl">,
+    signal?: AbortSignal,
   ): Promise<WispWebSocketSession> {
     const WS = opts.WebSocketImpl ?? getGlobalCtor<WebSocketConstructor>("WebSocket");
     if (!WS) {
@@ -109,6 +115,8 @@ export class WispWebSocketSession implements WispSession {
 
     return new Promise<WispWebSocketSession>((resolve, reject) => {
       let settled = false;
+      const extensions = new Set<number>();
+      const label = url.split(/[?#]/)[0];
       let motd: string | null = null;
       let authProxyRoutes: AuthProxyRoute[] = [];
       const useV2 = (opts.wispVersion ?? 2) === 2;
@@ -118,6 +126,7 @@ export class WispWebSocketSession implements WispSession {
       const fail = (err: Error) => {
         if (settled) return;
         settled = true;
+        signal?.removeEventListener("abort", cancel);
         try {
           ws.close();
         } catch {
@@ -126,16 +135,19 @@ export class WispWebSocketSession implements WispSession {
         reject(err);
       };
 
-      ws.onerror = () => fail(new Error(`WebSocket connection to ${connectUrl} failed`));
+      const cancel = () => fail(new Error("WebSocket handshake cancelled"));
+      signal?.addEventListener("abort", cancel, { once: true });
+      ws.onerror = () => fail(new Error(`WebSocket connection to ${label} failed`));
       ws.onclose = (ev: unknown) => {
         const closeEv = ev as { code?: number; reason?: string } | undefined;
         const code = closeEv?.code ?? 1006;
         const reason = closeEv?.reason ? `, reason=${closeEv.reason}` : "";
-        fail(new Error(`WebSocket closed during handshake (${connectUrl}, code=${code}${reason})`));
+        fail(new Error(`WebSocket closed during handshake (${label}, code=${code}${reason})`));
       };
       ws.onmessage = (e) => {
         const m = toUint8Array(e.data);
-        if (m.length < 5) return;
+        if (settled) return;
+        if (m.length < 5 || dataView(m).getUint32(1, true) !== 0) return fail(new Error("Invalid WebSocket handshake"));
         const type = m[0];
         if (type === WS_PKT.INFO) {
           try {
@@ -144,6 +156,10 @@ export class WispWebSocketSession implements WispSession {
             motd = parsedInfo.motd;
             authProxyRoutes = parsedInfo.authProxyRoutes;
             const exts: WispExtension[] = [{ id: EXT_ID.UDP, data: new Uint8Array(0) }];
+            for (const ext of info.extensions) extensions.add(ext.id);
+            if (extensions.has(EXT_ID.ABSOLUTE_CREDIT)) {
+              exts.push({ id: EXT_ID.ABSOLUTE_CREDIT, data: new Uint8Array() });
+            }
             if (opts.authToken) {
               exts.push({ id: EXT_ID.BEARER_AUTH, data: utf8Encode(opts.authToken) });
             }
@@ -157,8 +173,14 @@ export class WispWebSocketSession implements WispSession {
         }
         if (type === WS_PKT.CONTINUE && m.length >= 9) {
           settled = true;
+          signal?.removeEventListener("abort", cancel);
+          // Legacy unkernel v1 servers append "kw" and DNS/echo flags.
+          if (m[9] === 0x6b && m[10] === 0x77) {
+            if ((m[11] ?? 0) & 1) extensions.add(EXT_ID.DNS);
+            if ((m[11] ?? 0) & 2) extensions.add(EXT_ID.ECHO);
+          }
           const credit = dataView(m).getUint32(5, true);
-          resolve(new WispWebSocketSession(ws, credit, motd, authProxyRoutes));
+          resolve(new WispWebSocketSession(ws, credit, extensions, motd, authProxyRoutes));
           return;
         }
         if (type === WS_PKT.CLOSE) {
@@ -181,10 +203,18 @@ export class WispWebSocketSession implements WispSession {
         st.onData(m.subarray(5));
         break;
       case WS_PKT.CONTINUE:
-        if (m.length >= 9) {
-          st.credit = dv.getUint32(5, true);
-          st.pump();
+        if (st.isUdp) break;
+        if (this.extensions.has(EXT_ID.ABSOLUTE_CREDIT)) {
+          if (m.length !== 13) return this.closeStream(id, new Error("Invalid absolute CONTINUE"));
+          const limit = Number(dv.getBigUint64(5, true));
+          if (!Number.isSafeInteger(limit) || limit > st.sent + this.initialCredit) {
+            return this.closeStream(id, new Error("Invalid stream credit limit"));
+          }
+          st.limit = Math.max(st.limit, limit);
+        } else if (m.length >= 9) {
+          st.limit = st.sent + dv.getUint32(5, true);
         }
+        st.pump();
         break;
       case WS_PKT.CLOSE: {
         const reason = m[5] ?? WISP_CLOSE_REASON.UNSPECIFIED;
@@ -225,6 +255,12 @@ export class WispWebSocketSession implements WispSession {
     }
   }
 
+  openRequest(kind: number, data: Uint8Array, events: WispTcpStreamEvents): WispTcpStream {
+    const stream = this.openWsStream(kind, kind === EXT_ID.ECHO ? utf8Decode(data) : "", 0, events);
+    if (kind === EXT_ID.DNS) stream.write(data);
+    return stream;
+  }
+
   openTcpStream(host: string, port: number, events: WispTcpStreamEvents): WispTcpStream {
     return this.openWsStream(WS_STREAM_TYPE.TCP, host, port, events);
   }
@@ -244,7 +280,8 @@ export class WispWebSocketSession implements WispSession {
 
     const st: WsStreamState = {
       isUdp: false,
-      credit: this.initialCredit,
+      limit: this.initialCredit,
+      sent: 0,
       out: [],
       outBytes: 0,
       done: false,
@@ -257,7 +294,7 @@ export class WispWebSocketSession implements WispSession {
         st.scheduled = false;
         if (st.done || this.closed) return;
         const before = st.outBytes;
-        while (st.out.length > 0 && st.credit > 0) {
+        while (st.out.length > 0 && st.sent < st.limit) {
           let n = 0;
           let k = 0;
           while (k < st.out.length && n + st.out[k]!.length <= MAX_PACKET) {
@@ -275,8 +312,8 @@ export class WispWebSocketSession implements WispSession {
             pkt.set(chunk, off);
             off += chunk.length;
           }
-          if (!this.trySend(pkt)) break;
-          st.credit--;
+          if (!this.trySend(pkt)) return this.closeStream(id, new Error("WebSocket send failed"));
+          st.sent++;
           st.outBytes -= n;
         }
         if (st.outBytes < before) {
@@ -291,7 +328,7 @@ export class WispWebSocketSession implements WispSession {
       id,
       encodeWsConnectPayload(streamType, host, port),
     );
-    this.trySend(connectPkt);
+    if (!this.trySend(connectPkt)) queueMicrotask(() => this.closeStream(id, new Error("WebSocket send failed")));
     queueMicrotask(() => {
       if (!st.done) events.onConnect();
     });
@@ -300,7 +337,7 @@ export class WispWebSocketSession implements WispSession {
       write(data: Uint8Array) {
         if (st.done || data.length === 0) return;
         for (let off = 0; off < data.length; off += MAX_PACKET) {
-          st.out.push(data.slice(off, Math.min(off + MAX_PACKET, data.length)));
+          st.out.push(new Uint8Array(data.subarray(off, off + MAX_PACKET)));
         }
         st.outBytes += data.length;
         if (!st.scheduled) {
@@ -333,7 +370,8 @@ export class WispWebSocketSession implements WispSession {
 
     const st: WsStreamState = {
       isUdp: true,
-      credit: Number.POSITIVE_INFINITY,
+      limit: Number.POSITIVE_INFINITY,
+      sent: 0,
       out: [],
       outBytes: 0,
       done: false,
@@ -349,7 +387,7 @@ export class WispWebSocketSession implements WispSession {
       id,
       encodeWsConnectPayload(WS_STREAM_TYPE.UDP, host, port),
     );
-    this.trySend(connectPkt);
+    if (!this.trySend(connectPkt)) queueMicrotask(() => this.closeStream(id, new Error("WebSocket send failed")));
     queueMicrotask(() => {
       if (!st.done) events.onOpen?.();
     });
@@ -357,7 +395,7 @@ export class WispWebSocketSession implements WispSession {
     return {
       flowId: id,
       send: (data: Uint8Array) => {
-        if (st.done || this.closed) return;
+        if (st.done || this.closed || data.length > 65507 || (this.ws.bufferedAmount ?? 0) >= 1 << 20) return;
         const pkt = encodeWsPacket(WS_PKT.DATA, id, data);
         this.trySend(pkt);
       },

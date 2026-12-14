@@ -34,6 +34,7 @@ export type WebTransportConstructor = new (
 export interface WebSocketLike {
   binaryType: string;
   readonly readyState: number;
+  readonly bufferedAmount?: number;
   onopen: ((ev: unknown) => void) | null;
   onclose: ((ev: unknown) => void) | null;
   onerror: ((ev: unknown) => void) | null;
@@ -142,17 +143,17 @@ export interface WispClientOptions {
   mode?: WispTransportMode;
   /**
    * Happy-Eyeballs delay (ms) before racing WebSocket fallback while WebTransport connects.
-   * @default 350
+   * @default 1500
    */
   fallbackDelayMs?: number;
   /**
    * Overall handshake timeout (ms) before failing `connect()`.
-   * @default 6000
+   * @default 10000
    */
   handshakeTimeoutMs?: number;
   /**
    * Duration (ms) to remember UDP/443 blockage and skip WebTransport.
-   * @default 300000
+   * @default 60000
    */
   udpBlockedCacheMs?: number;
   /** Self-signed certificate SHA-256 hashes for local WebTransport dev relays. */
@@ -179,6 +180,8 @@ export interface WispSession {
   readonly activeUdpFlows: number;
   readonly bytesTx: number;
   readonly bytesRx: number;
+  readonly extensions: ReadonlySet<number>;
+  openRequest(kind: number, data: Uint8Array, events: WispTcpStreamEvents): WispTcpStream;
   openTcpStream(host: string, port: number, events: WispTcpStreamEvents): WispTcpStream;
   openHttpProxy(routeId: string, events: WispTcpStreamEvents): WispTcpStream;
   openUdpFlow(host: string, port: number, events: WispUdpFlowEvents): WispUdpFlow;

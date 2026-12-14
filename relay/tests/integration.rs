@@ -167,6 +167,11 @@ async fn wt_tcp_concurrent_and_udp_echo() -> Result<()> {
             r.read_exact(&mut got).await?;
             assert_eq!(got, msg.as_bytes());
             s.finish().await?;
+            // The echo server closes only after seeing the upstream FIN.
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), r.read(&mut got)).await??,
+                None
+            );
             Ok::<(), anyhow::Error>(())
         }));
     }
@@ -785,7 +790,7 @@ async fn wt_udp_close_is_5_bytes() -> Result<()> {
         u32::from_le_bytes(close_payload[0..4].try_into().unwrap()),
         flow_id
     );
-    assert_eq!(close_payload[4], close_reason::NETWORK_ERROR);
+    assert_eq!(close_payload[4], close_reason::CONNECTION_REFUSED);
     Ok(())
 }
 
@@ -879,4 +884,135 @@ fn auth_proxy_config_validation_rejects_unknown_duplicate_and_missing_env() {
     let msg = format!("{err:#}");
     assert!(msg.contains("Route 'gh' inject_headers['authorization']"));
     assert!(msg.contains("WISP_NONEXISTENT_TEST_VAR_XYZ"));
+}
+
+#[tokio::test]
+async fn wt_dns_echo_and_large_datagram() -> Result<()> {
+    let dns = UdpSocket::bind("127.0.0.1:0").await?;
+    let resolver = dns.local_addr()?;
+    let tcp = TcpListener::bind(resolver).await?;
+    let query = b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x01a\0\0\x10\0\x01";
+    let dns_server = tokio::spawn(async move {
+        let mut buf = [0; 512];
+        let (n, peer) = dns.recv_from(&mut buf).await?;
+        assert_eq!(&buf[..n], query);
+        buf[2] = 0x83;
+        dns.send_to(&buf[..n], peer).await?;
+        let (mut stream, _) = tcp.accept().await?;
+        assert_eq!(stream.read_u16().await? as usize, n);
+        stream.read_exact(&mut buf[..n]).await?;
+        assert_eq!(&buf[..n], query);
+        let mut answer = query.to_vec();
+        answer[2] = 0x81;
+        answer.resize(3000, 7);
+        stream.write_u16(answer.len() as u16).await?;
+        stream.write_all(&answer).await?;
+        Ok::<_, anyhow::Error>(answer)
+    });
+    let port = free_udp_port();
+    let cfg = RelayConfig {
+        allow_any_origin: true,
+        allow_loopback: true,
+        dns_servers: vec![resolver],
+        icmp_echo: true,
+        ..Default::default()
+    };
+    let tls = load_or_generate_tls(None, None, true, &[])?;
+    let hash = Sha256Digest::new(tls.cert_sha256);
+    let ctx = std::sync::Arc::new(wisp_wt_relay::RelayContext {
+        policy: SecurityPolicy::from_config(&cfg),
+        motd: None,
+        auth_proxy: None,
+        disable_raw_tcp: false,
+    });
+    tokio::spawn(wt_server::run_wt_server(
+        format!("127.0.0.1:{port}").parse()?,
+        tls.identity,
+        ctx,
+    ));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let client = Endpoint::client(
+        ClientConfig::builder()
+            .with_bind_default()
+            .with_server_certificate_hashes([hash])
+            .build(),
+    )?;
+    let conn = client.connect(format!("https://127.0.0.1:{port}/")).await?;
+    let (mut ctrl, mut recv) = conn.open_bi().await?.await?;
+    ctrl.write_all(&[stream_kind::CONTROL]).await?;
+    let info = encode_info(&InfoPayload {
+        major: 2,
+        minor: 1,
+        extensions: vec![Extension {
+            id: ext_id::UDP_DATA,
+            data: vec![],
+        }],
+    });
+    ctrl.write_all(&encode_control_frame(control_msg::INFO, &info))
+        .await?;
+    let (_, server_info) = read_ctrl(&mut recv).await?;
+    let exts = wisp_wt_relay::protocol::decode_info(&server_info)?.extensions;
+    for id in [ext_id::DNS, ext_id::ECHO, ext_id::UDP_DATA] {
+        assert!(exts.iter().any(|e| e.id == id));
+    }
+    assert_eq!(read_ctrl(&mut recv).await?.0, control_msg::READY);
+
+    let request = |kind, data: Vec<u8>| {
+        let conn = conn.clone();
+        async move {
+            let (mut send, mut recv) = conn.open_bi().await?.await?;
+            send.write_all(&[kind]).await?;
+            send.write_u16_le(data.len() as u16).await?;
+            send.write_all(&data).await?;
+            send.finish().await?;
+            let mut bytes = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(&mut bytes)).await??;
+            assert_eq!(&bytes[..2], &[0, 0]);
+            Ok::<_, anyhow::Error>(bytes[2..].to_vec())
+        }
+    };
+    let answer = request(stream_kind::DNS, query.to_vec()).await?;
+    assert_eq!(answer, dns_server.await??);
+    if std::process::Command::new("ping")
+        .args(["-c", "1", "127.0.0.1"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        assert!(
+            request(stream_kind::ECHO, b"localhost".to_vec())
+                .await?
+                .is_empty()
+        );
+    }
+
+    let udp = spawn_udp_echo().await?;
+    let mut payload = 42u32.to_le_bytes().to_vec();
+    payload.extend_from_slice(&udp.port().to_le_bytes());
+    payload.extend_from_slice(b"\x09\x00127.0.0.1");
+    ctrl.write_all(&encode_control_frame(control_msg::UDP_BIND, &payload))
+        .await?;
+    assert_eq!(
+        read_ctrl(&mut recv).await?,
+        (control_msg::UDP_BOUND, vec![42, 0, 0, 0, 0])
+    );
+    payload.truncate(4);
+    payload.resize(3004, 99);
+    ctrl.write_all(&encode_control_frame(control_msg::UDP_DATA, &payload))
+        .await?;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), read_ctrl(&mut recv)).await??,
+        (control_msg::UDP_DATA, payload)
+    );
+    Ok(())
+}
+
+#[test]
+fn query_tokens_round_trip_url_encoding() {
+    use wisp_wt_relay::security::extract_query_token;
+    assert_eq!(
+        extract_query_token("/?a=b&token=a%2Bb%3Dc%26d+e").as_deref(),
+        Some("a+b=c&d e")
+    );
+    assert_eq!(extract_query_token("/?token="), None);
+    assert_eq!(extract_query_token("/token=abc"), None);
 }

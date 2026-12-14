@@ -4,6 +4,8 @@ pub mod stream_kind {
     pub const CONTROL: u8 = 0x00;
     pub const TCP: u8 = 0x01;
     pub const HTTP_PROXY: u8 = 0x02;
+    pub const DNS: u8 = 0xf0;
+    pub const ECHO: u8 = 0xf1;
 }
 
 pub mod control_msg {
@@ -13,6 +15,7 @@ pub mod control_msg {
     pub const UDP_BIND: u8 = 0x10;
     pub const UDP_BOUND: u8 = 0x11;
     pub const UDP_CLOSE: u8 = 0x12;
+    pub const UDP_DATA: u8 = 0x13;
 }
 
 pub mod ws_pkt {
@@ -27,6 +30,7 @@ pub mod ws_stream_type {
     pub const TCP: u8 = 0x01;
     pub const UDP: u8 = 0x02;
     pub const HTTP_PROXY: u8 = 0x03;
+    pub use super::stream_kind::{DNS, ECHO};
 }
 
 pub mod ext_id {
@@ -37,6 +41,9 @@ pub mod ext_id {
     pub const STREAM_OPEN_CONFIRM: u8 = 0x05;
     pub const BEARER_AUTH: u8 = 0x10;
     pub const AUTH_PROXY: u8 = 0x11;
+    pub const ABSOLUTE_CREDIT: u8 = 0x12;
+    pub const UDP_DATA: u8 = 0x13;
+    pub use super::stream_kind::{DNS, ECHO};
 }
 
 pub mod close_reason {
@@ -89,6 +96,9 @@ pub fn decode_info(data: &[u8]) -> Result<InfoPayload> {
     let (&[major, minor], mut rest) = data
         .split_first_chunk::<2>()
         .ok_or_else(|| anyhow::anyhow!("INFO payload too short"))?;
+    if major != 2 {
+        bail!("Unsupported INFO version");
+    }
     let mut extensions = Vec::new();
     while !rest.is_empty() {
         let (&[id, b0, b1, b2, b3], after_hdr) = rest
@@ -151,7 +161,7 @@ pub fn decode_varint(buf: &[u8]) -> Result<(u64, usize)> {
     let first = buf[0];
     let prefix = first >> 6;
     let len = 1usize << prefix;
-    if buf.len() < len {
+    if len > 4 || buf.len() < len {
         bail!("truncated varint");
     }
     let mut v = (first & 0x3f) as u64;

@@ -2,6 +2,7 @@ pub mod auth_proxy;
 pub mod config;
 pub mod protocol;
 pub mod security;
+mod services;
 pub mod tls;
 pub mod ws_server;
 pub mod wt_server;
@@ -35,6 +36,15 @@ async fn resolve_bind_addr(addr: &str, flag: &str) -> Result<SocketAddr> {
 
 pub async fn run_relay(mut cfg: RelayConfig) -> Result<()> {
     cfg.apply_dev_preset();
+    anyhow::ensure!(cfg.auth_token.as_deref() != Some(""), "Empty auth token");
+    anyhow::ensure!(
+        (1..=65535).contains(&cfg.max_streams_per_session),
+        "Invalid stream limit"
+    );
+    anyhow::ensure!(
+        cfg.cert.is_some() == cfg.key.is_some(),
+        "Both --cert and --key are required"
+    );
 
     let wt_bind = resolve_bind_addr(&cfg.wt_bind, "--wt-bind").await?;
     let ws_bind = resolve_bind_addr(&cfg.ws_bind, "--ws-bind").await?;
@@ -80,13 +90,36 @@ pub async fn run_relay(mut cfg: RelayConfig) -> Result<()> {
             .map(Arc::new),
         disable_raw_tcp: cfg.disable_raw_tcp,
     });
-    let wt_fut = wt_server::run_wt_server(wt_bind, tls.identity, Arc::clone(&ctx));
+    let endpoint = wt_server::bind_endpoint(wt_bind, tls.identity)?;
+    let listener = TcpListener::bind(ws_bind)
+        .await
+        .context("Bind WebSocket server")?;
+    let wt_bind = endpoint.local_addr()?;
+    let ws_bind = listener.local_addr()?;
+    let wt_fut = wt_server::serve(endpoint, Arc::clone(&ctx));
     let ws_tls = if cfg.ws_tls {
         Some(tls.rustls_config)
     } else {
         None
     };
-    let ws_fut = ws_server::run_ws_server(ws_bind, ws_tls, ctx);
+    let ws_fut = ws_server::serve(listener, ws_tls, ctx);
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    if cfg.stdio {
+        println!(
+            "{}",
+            serde_json::json!({
+                "sha256Base64": tls.cert_sha256_base64,
+                "wtPort": wt_bind.port(),
+                "wsPort": ws_bind.port(),
+            })
+        );
+        // A dropped parent closes the pipe even on an unclean exit.
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            let _ = shutdown_tx.send(());
+        });
+    }
 
     let dev_fut = async {
         match cfg.dev_http_bind {
@@ -100,6 +133,7 @@ pub async fn run_relay(mut cfg: RelayConfig) -> Result<()> {
         r = wt_fut => r?,
         r = ws_fut => r?,
         r = dev_fut => r?,
+        _ = shutdown_rx, if cfg.stdio => {},
     }
     Ok(())
 }
