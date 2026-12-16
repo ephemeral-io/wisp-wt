@@ -14,6 +14,7 @@ pub struct SecurityPolicy {
 }
 
 pub struct SecurityPolicyInner {
+    pub broker: Option<crate::reverse::Broker>,
     pub allow_origins: Vec<String>,
     pub allow_any_origin: bool,
     pub auth_token: Option<String>,
@@ -114,6 +115,7 @@ impl SecurityPolicy {
     pub fn from_config(cfg: &RelayConfig) -> Self {
         Self {
             inner: Arc::new(SecurityPolicyInner {
+                broker: cfg.control_bind.map(|_| crate::reverse::Broker::default()),
                 allow_origins: cfg
                     .allow_origins
                     .iter()
@@ -190,6 +192,9 @@ impl SecurityPolicy {
     }
 
     pub fn verify_token(&self, candidate: Option<&str>) -> bool {
+        if self.broker.is_some() {
+            return false;
+        }
         let Some(expected) = &self.auth_token else {
             return true;
         };
@@ -200,7 +205,7 @@ impl SecurityPolicy {
     }
 
     pub fn requires_auth(&self) -> bool {
-        self.auth_token.is_some()
+        self.auth_token.is_some() || self.broker.is_some()
     }
 
     pub fn try_acquire_session(&self, ip: IpAddr) -> Option<SessionPermit> {
@@ -344,6 +349,9 @@ pub async fn resolve_and_check_target(
         return Err(close_reason::INVALID_INFO);
     }
 
+    if policy.broker.is_some() && matches!(port, 25 | 465 | 587 | 2525) {
+        return Err(close_reason::BLOCKED);
+    }
     let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
     if host_lower.is_empty() {
         return Err(close_reason::INVALID_INFO);

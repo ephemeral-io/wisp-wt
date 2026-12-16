@@ -1,3 +1,4 @@
+import { acceptWebTransport } from "./reverse.ts";
 import {
   CONTROL_MSG,
   EXT_ID,
@@ -57,6 +58,7 @@ export class WispWebTransportSession implements WispSession {
   readonly extensions = new Set<number>();
   private readonly tcpClosers = new Set<(err: Error) => void>();
   private pendingPackets = 0;
+  private readonly abort = new AbortController();
   private readonly transport: WebTransportLike;
   private ctrlWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
   private ctrlReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
@@ -75,7 +77,7 @@ export class WispWebTransportSession implements WispSession {
 
   static async connect(
     url: string,
-    opts: Pick<WispClientOptions, "serverCertificateHashes" | "authToken" | "WebTransportImpl">,
+    opts: Pick<WispClientOptions, "serverCertificateHashes" | "authToken" | "WebTransportImpl" | "onIncomingConnection">,
     signal?: AbortSignal,
   ): Promise<WispWebTransportSession> {
     const WT = opts.WebTransportImpl ?? getGlobalCtor<WebTransportConstructor>("WebTransport");
@@ -103,7 +105,12 @@ export class WispWebTransportSession implements WispSession {
         throw new Error(`WebTransport connection to ${url.split(/[?#]/)[0]} failed: ${base.message}`, { cause: base });
       }
       if (session.closed) throw new Error("WebTransport closed during handshake");
-      await session.handshake(opts.authToken);
+      const incoming = transport.incomingBidirectionalStreams;
+      await session.handshake(opts.authToken, !!incoming && !!opts.onIncomingConnection);
+      if (incoming && opts.onIncomingConnection && session.extensions.has(EXT_ID.REVERSE)) {
+        void acceptWebTransport(incoming, opts.onIncomingConnection, session.abort.signal)
+          .catch(() => session.close());
+      }
       if (session.closed) throw new Error("WebTransport closed during handshake");
       return session;
     } catch (err) {
@@ -114,7 +121,7 @@ export class WispWebTransportSession implements WispSession {
     }
   }
 
-  private async handshake(authToken?: string): Promise<void> {
+  private async handshake(authToken?: string, reverse = false): Promise<void> {
     const ctrl = await this.transport.createBidirectionalStream();
     this.ctrlWriter = ctrl.writable.getWriter();
     this.ctrlReader = ctrl.readable.getReader();
@@ -124,6 +131,7 @@ export class WispWebTransportSession implements WispSession {
       { id: EXT_ID.UDP_DATA, data: new Uint8Array(0) },
       { id: EXT_ID.STREAM_OPEN_CONFIRM, data: new Uint8Array(0) },
     ];
+    if (reverse) exts.push({id:EXT_ID.REVERSE, data:new Uint8Array()});
     if (authToken) {
       exts.push({ id: EXT_ID.BEARER_AUTH, data: utf8Encode(authToken) });
     }
@@ -592,6 +600,7 @@ export class WispWebTransportSession implements WispSession {
     if (this.closed) return;
     this.closed = true;
     this.closeError = err;
+    this.abort.abort();
     try { this.transport.close({ closeCode: 0, reason: "session closed" }); } catch {}
     for (const finish of this.tcpClosers) finish(err ?? new Error("Session closed"));
     for (const [, pending] of this.pendingUdpBinds) {

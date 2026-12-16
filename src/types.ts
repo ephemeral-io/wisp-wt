@@ -18,7 +18,13 @@ export interface WebTransportDatagramsLike {
   readonly maxDatagramSize?: number;
 }
 
+export interface ReverseSocket extends WebTransportBidiStreamLike {
+  close(): Promise<void>;
+}
+export type ReverseHandler = (tunnelId: string, signal: AbortSignal) => Promise<ReverseSocket>;
+
 export interface WebTransportLike {
+  readonly incomingBidirectionalStreams?: ReadableStream<WebTransportBidiStreamLike>;
   readonly ready: Promise<void>;
   readonly closed: Promise<unknown>;
   readonly datagrams: WebTransportDatagramsLike;
@@ -158,7 +164,17 @@ export interface WispClientOptions {
   udpBlockedCacheMs?: number;
   /** Self-signed certificate SHA-256 hashes for local WebTransport dev relays. */
   serverCertificateHashes?: WispServerCertificateHash[];
-  /** Bearer token sent in `EXT_ID.BEARER_AUTH` (and `?token=` on WebSocket). */
+  /** Optional server-initiated streams. Resolve only locally authorized IDs. */
+  onIncomingConnection?: ReverseHandler;
+  /** Called once per new handshake, including reconnects, never cached. */
+  endpoints?: (signal: AbortSignal) => Promise<{
+    wtUrl: string; wsUrl: string;
+    serverCertificateHashes?: WispServerCertificateHash[];
+    authToken: string; wsAuthToken: string;
+  }>;
+  /** WebSocket-specific ticket when racing two single-use connections. */
+  wsAuthToken?: string;
+  /** Bearer token sent in EXT_ID.BEARER_AUTH in the v2 handshake only. */
   authToken?: string;
   /**
    * Wisp protocol version.

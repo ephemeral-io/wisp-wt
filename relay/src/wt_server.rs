@@ -143,7 +143,28 @@ async fn run_wt_session(
     let client_info = decode_info(&payload)?;
 
     let info_token = extract_token_from_info(&client_info);
-    if policy.requires_auth() && http_token.is_none() {
+    let mut incoming = None;
+    if let Some(broker) = &policy.broker {
+        if client_info
+            .extensions
+            .iter()
+            .any(|e| e.id == ext_id::REVERSE)
+        {
+            incoming = info_token
+                .as_deref()
+                .and_then(|t| broker.consume(t, crate::reverse::Transport::Wt));
+        }
+        if incoming.is_none() {
+            ctrl_send
+                .write_all(&encode_control_frame(
+                    control_msg::CLOSE,
+                    &[close_reason::AUTH_INVALID_PASSWORD],
+                ))
+                .await?;
+            let _ = ctrl_send.finish().await;
+            bail!("Invalid or expired managed ticket");
+        }
+    } else if policy.requires_auth() && http_token.is_none() {
         if info_token.is_none() {
             let _ = ctrl_send
                 .write_all(&encode_control_frame(
@@ -176,6 +197,12 @@ async fn run_wt_session(
         id: ext_id::STREAM_OPEN_CONFIRM,
         data: vec![],
     }];
+    if incoming.is_some() {
+        server_exts.push(Extension {
+            id: ext_id::REVERSE,
+            data: vec![],
+        });
+    }
     let large_udp = raw
         && client_info
             .extensions
@@ -240,6 +267,18 @@ async fn run_wt_session(
                     && udp_flows.get(&id).is_some_and(|flow| flow.task.id() == task_id) {
                     udp_flows.remove(&id);
                 }
+            }
+            reverse = crate::reverse::next(&mut incoming) => {
+                let Some(reverse)=reverse else {
+                    conn.close(0u32.into(),b"Lease expired");
+                    break;
+                };
+                if !limiter.allow() || tasks.len()>=policy.max_streams_per_session {continue;}
+                let conn=conn.clone();
+                tasks.spawn(async move {
+                    let _=crate::reverse::wt(conn,reverse).await;
+                    None
+                });
             }
             bi = conn.accept_bi() => {
                 let (mut send, recv) = bi?;

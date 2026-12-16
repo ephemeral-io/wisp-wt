@@ -20,7 +20,7 @@ const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 const DEFAULT_UDP_BLOCKED_CACHE_MS = 60_000;
 
 function normalizeClientOptions(opts: WispClientOptions): WispClientOptions {
-  if (!opts.url && !opts.wtUrl && !opts.wsUrl) {
+  if (!opts.endpoints && !opts.url && !opts.wtUrl && !opts.wsUrl) {
     throw new TypeError("WispClient requires at least one of `url`, `wtUrl`, or `wsUrl`");
   }
   if (!opts.url) {
@@ -286,10 +286,13 @@ export class WispClient {
 
   protected async establishSession(signal: AbortSignal): Promise<WispSession> {
     const t0 = performance.now();
-    const opts = this.opts;
+    const opts = this.opts.endpoints
+      ? { ...this.opts, ...await this.opts.endpoints(signal) }
+      : this.opts;
+    signal.throwIfAborted();
     const mode = opts.mode ?? "auto";
     const wtUrl = opts.wtUrl;
-    const wsUrl = this.resolveWsUrl();
+    const wsUrl = opts.wsUrl ?? this.resolveWsUrl();
     const timeout = opts.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
     const delay = mode === "race" ? 0 : opts.fallbackDelayMs ?? DEFAULT_FALLBACK_DELAY_MS;
     const cached = mode === "auto" && Date.now() < this.udpBlockedUntil && wsUrl;
@@ -340,7 +343,7 @@ export class WispClient {
         if (settled || wsStarted) return;
         wsStarted = true;
         if (!wsUrl) return fail(new Error("wsUrl not configured"));
-        WispWebSocketSession.connect(wsUrl, opts, attempts.signal).then(
+        WispWebSocketSession.connect(wsUrl, { ...opts, authToken: opts.wsAuthToken ?? opts.authToken }, attempts.signal).then(
           (session) => win(session, reason),
           (err) => {
             wsError = toError(err);

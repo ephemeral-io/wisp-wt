@@ -170,12 +170,19 @@ where
     });
 
     let mut session_token = http_token.clone();
+    let mut incoming = None;
     let mut absolute = false;
     if is_v2 {
         let mut exts = vec![Extension {
             id: ext_id::ABSOLUTE_CREDIT,
             data: Vec::new(),
         }];
+        if policy.broker.is_some() {
+            exts.push(Extension {
+                id: ext_id::REVERSE,
+                data: vec![],
+            });
+        }
         if !disable_raw_tcp
             && auth_proxy.as_ref().is_none_or(|ap| {
                 ap.resolve_principal(session_token.as_deref(), false)
@@ -233,7 +240,22 @@ where
             .iter()
             .any(|e| e.id == ext_id::ABSOLUTE_CREDIT);
         let info_tok = extract_token_from_info(&client_info);
-        if policy.requires_auth() && session_token.is_none() {
+        if let Some(broker) = &policy.broker {
+            if client_info
+                .extensions
+                .iter()
+                .any(|e| e.id == ext_id::REVERSE)
+            {
+                incoming = info_tok
+                    .as_deref()
+                    .and_then(|t| broker.consume(t, crate::reverse::Transport::Ws));
+            }
+            if incoming.is_none() {
+                send_ws_close(&out_tx, 0, close_reason::AUTH_INVALID_PASSWORD).await;
+                finish_writer(out_tx, writer_task).await;
+                return Ok(());
+            }
+        } else if policy.requires_auth() && session_token.is_none() {
             let reason = match info_tok {
                 None => Some(close_reason::AUTH_REQUIRED),
                 Some(ref t) if !policy.verify_token(Some(t.as_str())) => {
@@ -287,6 +309,9 @@ where
     let mut streams: HashMap<u32, StreamEntry> = HashMap::new();
     let mut tasks = JoinSet::new();
     let mut stream_limiter = policy.new_stream_limiter();
+    let mut reverse: HashMap<u32, (mpsc::Sender<Vec<u8>>, AbortHandle)> = HashMap::new();
+    let mut reverse_tasks = JoinSet::new();
+    let mut next_reverse = 0u32;
 
     loop {
         let msg = tokio::select! {
@@ -298,6 +323,26 @@ where
                 continue;
             }
             _ = out_tx.closed() => break,
+            item = crate::reverse::next(&mut incoming) => {
+                let Some(item)=item else {break;};
+                if !stream_limiter.allow() || streams.len()+reverse.len()>=policy.max_streams_per_session {continue;}
+                let Some(id)=next_reverse.checked_add(1) else {break;};
+                next_reverse=id;
+                let (tx,rx)=mpsc::channel(4);
+                let out=out_tx.clone();
+                let task=reverse_tasks.spawn(async move{
+                    if crate::reverse::ws(id,item,rx,out.clone()).await.is_err(){
+                        let _=out.send(crate::reverse::reset(id)).await;
+                    }
+                    id
+                });
+                reverse.insert(id,(tx,task));
+                continue;
+            }
+            result=reverse_tasks.join_next(),if !reverse_tasks.is_empty()=>{
+                if let Some(Ok(id))=result {reverse.remove(&id);}
+                continue;
+            }
             next_msg = ws_stream.next() => {
                 match next_msg {
                     Some(Ok(m)) => m,
@@ -316,12 +361,24 @@ where
         let payload = &data[5..];
 
         match data[0] {
+            ext_id::REVERSE => {
+                if let Some((tx, _)) = reverse.get(&id)
+                    && (payload.len() > 32769 || tx.try_send(payload.to_vec()).is_err())
+                {
+                    if let Some((_, task)) = reverse.remove(&id) {
+                        task.abort();
+                    }
+                    let _ = out_tx.send(crate::reverse::reset(id)).await;
+                }
+            }
             ws_pkt::CONNECT => {
                 if !(3..=1027).contains(&payload.len()) {
                     send_ws_close(&out_tx, id, close_reason::INVALID_INFO).await;
                     continue;
                 }
-                if !stream_limiter.allow() || streams.len() >= policy.max_streams_per_session {
+                if !stream_limiter.allow()
+                    || streams.len() + reverse.len() >= policy.max_streams_per_session
+                {
                     send_ws_close(&out_tx, id, close_reason::THROTTLED).await;
                     continue;
                 }
@@ -421,6 +478,7 @@ where
             _ => {}
         }
     }
+    drop(reverse_tasks);
     drop(tasks);
     finish_writer(out_tx, writer_task).await;
     Ok(())

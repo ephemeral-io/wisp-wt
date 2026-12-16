@@ -1,6 +1,7 @@
 pub mod auth_proxy;
 pub mod config;
 pub mod protocol;
+pub mod reverse;
 pub mod security;
 mod services;
 pub mod tls;
@@ -90,6 +91,42 @@ pub async fn run_relay(mut cfg: RelayConfig) -> Result<()> {
             .map(Arc::new),
         disable_raw_tcp: cfg.disable_raw_tcp,
     });
+    let managed = if let Some(bind) = cfg.control_bind {
+        anyhow::ensure!(
+            (bind.ip().is_loopback()
+                || ((cfg.stdio || cfg.managed_container) && bind.ip().is_unspecified()))
+                && !cfg.allow_loopback
+                && !cfg.allow_any_origin
+                && cfg.auth_token.is_none()
+                && cfg.auth_proxy_config.is_none()
+                && !cfg.allow_origins.is_empty()
+                && cfg.allow_origins.iter().all(|s| !s.contains('*')),
+            "Managed mode requires private control, exact origins and private network blocking"
+        );
+        let secret = std::env::var("WISP_CONTROL_SECRET").context("Missing control secret")?;
+        anyhow::ensure!(secret.len() >= 32, "Short control secret");
+        Some((
+            TcpListener::bind(bind).await?,
+            secret,
+            ctx.policy.broker.clone().unwrap(),
+        ))
+    } else {
+        None
+    };
+    let control_port = managed
+        .as_ref()
+        .map(|(l, _, _)| l.local_addr().map(|a| a.port()))
+        .transpose()?;
+    let control = async {
+        match managed {
+            Some((listener, secret, broker)) => {
+                broker
+                    .serve(listener, secret, tls.cert_sha256_base64.clone())
+                    .await
+            }
+            None => std::future::pending().await,
+        }
+    };
     let endpoint = wt_server::bind_endpoint(wt_bind, tls.identity)?;
     let listener = TcpListener::bind(ws_bind)
         .await
@@ -112,6 +149,7 @@ pub async fn run_relay(mut cfg: RelayConfig) -> Result<()> {
                 "sha256Base64": tls.cert_sha256_base64,
                 "wtPort": wt_bind.port(),
                 "wsPort": ws_bind.port(),
+                "controlPort":control_port,
             })
         );
         // A dropped parent closes the pipe even on an unclean exit.
@@ -124,12 +162,14 @@ pub async fn run_relay(mut cfg: RelayConfig) -> Result<()> {
     let dev_fut = async {
         match cfg.dev_http_bind {
             Some(dev_bind) => {
-                run_dev_http_server(dev_bind, wt_bind, ws_bind, tls.cert_sha256_base64).await
+                run_dev_http_server(dev_bind, wt_bind, ws_bind, tls.cert_sha256_base64.clone())
+                    .await
             }
             None => std::future::pending().await,
         }
     };
     tokio::select! {
+        r = control => r?,
         r = wt_fut => r?,
         r = ws_fut => r?,
         r = dev_fut => r?,

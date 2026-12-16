@@ -1,3 +1,4 @@
+import { ReverseWebSocket } from "./reverse.ts";
 import {
   EXT_ID,
   WISP_CLOSE_REASON,
@@ -57,6 +58,7 @@ export class WispWebSocketSession implements WispSession {
 
   readonly extensions: Set<number>;
   private readonly ws: WebSocketLike;
+  private reverse?: ReverseWebSocket;
   private initialCredit: number;
   private nextId = 1;
   private closed = false;
@@ -89,7 +91,7 @@ export class WispWebSocketSession implements WispSession {
 
   static connect(
     url: string,
-    opts: Pick<WispClientOptions, "authToken" | "wispVersion" | "WebSocketImpl">,
+    opts: Pick<WispClientOptions, "authToken" | "wispVersion" | "WebSocketImpl" | "onIncomingConnection">,
     signal?: AbortSignal,
   ): Promise<WispWebSocketSession> {
     const WS = opts.WebSocketImpl ?? getGlobalCtor<WebSocketConstructor>("WebSocket");
@@ -97,22 +99,10 @@ export class WispWebSocketSession implements WispSession {
       return Promise.reject(new Error("WebSocket is not available in this environment"));
     }
 
-    let connectUrl = url;
-    if (opts.authToken) {
-      try {
-        const parsed = new URL(url);
-        if (!parsed.searchParams.has("token")) {
-          parsed.searchParams.set("token", opts.authToken);
-          connectUrl = parsed.toString();
-        }
-      } catch {
-        const sep = url.includes("?") ? "&" : "?";
-        if (!/[?&]token=/.test(url)) {
-          connectUrl = `${url}${sep}token=${encodeURIComponent(opts.authToken)}`;
-        }
-      }
+    if (opts.wispVersion === 1 && opts.authToken) {
+      return Promise.reject(new Error("Bearer authentication requires Wisp v2"));
     }
-
+    const connectUrl = url;
     return new Promise<WispWebSocketSession>((resolve, reject) => {
       let settled = false;
       const extensions = new Set<number>();
@@ -160,6 +150,9 @@ export class WispWebSocketSession implements WispSession {
             if (extensions.has(EXT_ID.ABSOLUTE_CREDIT)) {
               exts.push({ id: EXT_ID.ABSOLUTE_CREDIT, data: new Uint8Array() });
             }
+            if (opts.onIncomingConnection && extensions.has(EXT_ID.REVERSE)) {
+              exts.push({id: EXT_ID.REVERSE, data: new Uint8Array()});
+            }
             if (opts.authToken) {
               exts.push({ id: EXT_ID.BEARER_AUTH, data: utf8Encode(opts.authToken) });
             }
@@ -180,7 +173,11 @@ export class WispWebSocketSession implements WispSession {
             if ((m[11] ?? 0) & 2) extensions.add(EXT_ID.ECHO);
           }
           const credit = dataView(m).getUint32(5, true);
-          resolve(new WispWebSocketSession(ws, credit, extensions, motd, authProxyRoutes));
+          const session = new WispWebSocketSession(ws, credit, extensions, motd, authProxyRoutes);
+          if (opts.onIncomingConnection && extensions.has(EXT_ID.REVERSE)) {
+            session.reverse = new ReverseWebSocket(opts.onIncomingConnection, (data) => session.trySend(data));
+          }
+          resolve(session);
           return;
         }
         if (type === WS_PKT.CLOSE) {
@@ -195,6 +192,10 @@ export class WispWebSocketSession implements WispSession {
     if (m.length < 5) return;
     const dv = dataView(m);
     const id = dv.getUint32(1, true);
+    if (m[0] === EXT_ID.REVERSE) {
+      this.reverse?.packet(id, m.subarray(5));
+      return;
+    }
     const st = this.streams.get(id);
     if (!st) return;
 
@@ -431,6 +432,7 @@ export class WispWebSocketSession implements WispSession {
     if (this.closed) return;
     this.closed = true;
     this.closeError = err;
+    this.reverse?.close();
     for (const id of this.streams.keys()) {
       this.closeStream(id, err);
     }

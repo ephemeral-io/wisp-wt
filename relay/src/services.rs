@@ -105,6 +105,7 @@ pub async fn echo(policy: &SecurityPolicy, host: &str) -> Result<Vec<u8>, u8> {
         .find(SocketAddr::is_ipv4)
         .ok_or(close_reason::UNREACHABLE)?;
     let mut cmd = Command::new("ping");
+    cmd.env_remove("WISP_CONTROL_SECRET");
     #[cfg(windows)]
     cmd.args(["-n", "1", "-w", "3000"]);
     #[cfg(not(windows))]

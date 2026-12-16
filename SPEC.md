@@ -196,3 +196,55 @@ When `--auth-proxy-config <path.json>` is enabled on the `wisp-wt` relay, the re
   - Configured `strip_request_headers` and hop-by-hop headers are stripped before `inject_headers` are applied; `Host` is overwritten with the pinned upstream host.
   - Upstream dialing is SSRF-checked via `resolve_and_check_target`; `3xx` redirects are returned raw without following.
   - `--disable-raw-tcp` disables raw TCP, UDP, DNS and ICMP when operating as an auth-proxy-only relay.
+
+## Managed reverse streams (extension 0x14)
+
+A v2 client opts in with an empty REVERSE extension and a local
+`onIncomingConnection(tunnelId, signal)` handler. A managed relay requires
+both the extension and an INFO bearer ticket. The supervisor sends separate
+SHA-256 ticket digests for WT and WS to the one relay that owns the lease.
+Tickets are single-use, valid for 40 seconds and never sent in URLs.
+A reconnect calls the client's `endpoints` provider for fresh credentials.
+
+The relay initiates a WT bidirectional stream with byte 0x14, one byte of
+length (1..64), then an ASCII tunnel ID ([A-Za-z0-9_-]). It waits for one byte
+from the client, 0 on accept, 1 on rejection. Accepted streams carry raw TCP
+in both directions with independent FIN. A reset terminates the stream.
+Only client-side configuration maps an ID to a guest port.
+
+On Wisp v2 WebSocket fallback the normal little-endian packet header uses
+type 0x14, a server-allocated nonzero ID in its own space and an operation
+byte. OPEN (0) carries the ID string, ACCEPT (1) confirms a successful dial,
+DATA (2) carries 1..32768 bytes, FIN (3) closes the sending half, RESET (4)
+aborts both directions and CREDIT (5) permits the next DATA packet. ACCEPT
+allows one DATA in each direction. Retire one DATA only after completing
+the corresponding write. FIN follows the last credit. No reverse UDP is
+defined.
+
+### Supervisor socket
+
+Set WISP_CONTROL_SECRET (at least 32 random characters) and pass
+`--control-bind 127.0.0.1:PORT`. In an isolated container with `--stdio`,
+bind inside its namespace and publish the control port on loopback only.
+A scheduler can use `--managed-container` instead to run without a parent
+pipe. Limit its control and WebSocket ports to the gateway security group.
+Never route this cleartext socket to public networks. Use an exact allowed
+origin, TLS or a trusted WSS terminator, and keep private address blocking
+on. The separate supervisor protocol is one JSON line (at most 8192 bytes)
+per connection with `secret`, lease `id`, and one of these operations.
+
+| op | extra fields | action |
+| --- | --- | --- |
+| grant | wt, ws, tunnels, optional vm | Install both digests and routes, replacing any grant for the same machine |
+| renew | tunnels | Replace IDs and extend the lease to 90 s |
+| routes | tunnels | Replace IDs without renewal |
+| status | | Read active transport |
+| revoke | | Close the lease and streams |
+| connect | tunnel | Open an authorized stream |
+
+The first five operations reply with a JSON line containing `ok`,
+`pin` (base64 SHA-256 of the WebTransport certificate) and `transport`
+(null when offline). For connect, wait for a single zero byte
+before sending any TCP payload. EOF without an acknowledgement means failure.
+Removing a route closes its streams. The managed listener exits after 90 s
+without any leases so an abandoned supervisor cannot leave a relay running.

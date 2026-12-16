@@ -43,6 +43,7 @@ pub mod ext_id {
     pub const AUTH_PROXY: u8 = 0x11;
     pub const ABSOLUTE_CREDIT: u8 = 0x12;
     pub const UDP_DATA: u8 = 0x13;
+    pub const REVERSE: u8 = 0x14;
     pub use super::stream_kind::{DNS, ECHO};
 }
 

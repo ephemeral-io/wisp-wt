@@ -16,6 +16,10 @@ pub struct RelayConfig {
     #[arg(long, env = "WISP_WS_BIND", default_value = "127.0.0.1:4434")]
     pub ws_bind: String,
 
+    /// Enable managed sessions and reverse streams. Requires WISP_CONTROL_SECRET.
+    #[arg(long, env = "WISP_CONTROL_BIND")]
+    pub control_bind: Option<SocketAddr>,
+
     /// Enable TLS (wss://) on the WebSocket listener using the same cert/key
     #[arg(long, env = "WISP_WS_TLS", default_value_t = false)]
     pub ws_tls: bool,
@@ -104,6 +108,10 @@ pub struct RelayConfig {
     #[arg(long)]
     pub stdio: bool,
 
+    /// Run under a container scheduler with private TCP supervisor ports.
+    #[arg(long, requires = "control_bind", conflicts_with = "stdio")]
+    pub managed_container: bool,
+
     /// Optional Message of the Day sent in Wisp v2 INFO extension 0x04
     #[arg(long, env = "WISP_MOTD")]
     pub motd: Option<String>,
@@ -144,6 +152,7 @@ impl Default for RelayConfig {
             wt_bind: "127.0.0.1:4433".to_string(),
             ws_bind: "127.0.0.1:4434".to_string(),
             ws_tls: false,
+            control_bind: None,
             dev_http_bind: None,
             cert: None,
             key: None,
@@ -164,6 +173,7 @@ impl Default for RelayConfig {
             dns_servers: Vec::new(),
             icmp_echo: false,
             stdio: false,
+            managed_container: false,
             motd: None,
             auth_proxy_config: None,
             disable_raw_tcp: false,

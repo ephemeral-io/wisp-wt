@@ -25,6 +25,8 @@ export {
 } from "./protocol.ts";
 export type {
   AuthProxyRoute,
+  ReverseHandler,
+  ReverseSocket,
   WebSocketConstructor,
   WebSocketLike,
   WebTransportBidiStreamLike,

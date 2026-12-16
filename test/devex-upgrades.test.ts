@@ -155,8 +155,8 @@ describe("auth error fail-fast", () => {
   });
 });
 
-describe("WS ?token= query propagation", () => {
-  test("appends ?token= when authToken is provided and not already in URL", async () => {
+describe("WebSocket credentials", () => {
+  test("never puts authToken into the handshake URL", async () => {
     const seenUrls: string[] = [];
     const MockWS = class {
       readyState = 1;
@@ -178,6 +178,6 @@ describe("WS ?token= query propagation", () => {
     });
 
     await expect(client.connect()).rejects.toThrow();
-    expect(seenUrls[0]).toBe("wss://relay.example.com/wisp?token=tok%2B123%2Fabc");
+    expect(seenUrls[0]).toBe("wss://relay.example.com/wisp");
   });
 });
