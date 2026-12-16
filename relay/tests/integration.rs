@@ -957,6 +957,13 @@ async fn wt_dns_echo_and_large_datagram() -> Result<()> {
     }
     assert_eq!(read_ctrl(&mut recv).await?.0, control_msg::READY);
 
+    let (mut probe, mut status) = conn.open_bi().await?.await?;
+    probe.write_all(&[stream_kind::PROBE]).await?;
+    probe.finish().await?;
+    let mut reply = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), status.read_to_end(&mut reply)).await??;
+    assert_eq!(reply, [0, 0]);
+
     let request = |kind, data: Vec<u8>| {
         let conn = conn.clone();
         async move {

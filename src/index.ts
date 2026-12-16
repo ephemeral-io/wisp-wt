@@ -53,4 +53,4 @@ export {
   type WispWtBackend,
 } from "./unkernel.ts";
 export { WispWebSocketSession } from "./ws-session.ts";
-export { WispWebTransportSession } from "./wt-session.ts";
+export { WispWebTransportSession, WispTransportStallError } from "./wt-session.ts";

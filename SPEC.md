@@ -38,6 +38,7 @@ The first byte of every client-initiated QUIC bidirectional stream identifies it
 | `0x00` | **Control Stream** | Exactly 1 (opened first by client) |
 | `0x01` | **Guest TCP Stream** | 1 per guest TCP connection |
 | `0x02` | **`HTTP_PROXY` Stream** | 1 per capability-gated HTTP proxy request |
+| `0xf2` | **Relay probe** | At most one outstanding client probe |
 
 ### 2.3 Control Stream (`0x00`) Framing
 
@@ -142,6 +143,16 @@ When both peers advertise empty INFO extension `0x12`, the stream-zero CONTINUE 
 ---
 
 ## 3. Fallback & Resilience
+
+With `streamProbeMs` enabled, a stream still awaiting a status after this
+interval triggers a single shared probe on a new bidirectional stream.
+The client sends `0xf2` and FIN. The relay returns `[0, 0]` and FIN without
+opening an upstream socket. The usual stream limits apply. Any complete
+status, including an older relay's INVALID_INFO, proves the path is alive.
+If no status or payload arrives for another interval, the client closes
+that session and uses the UDP backoff for the next automatic connection.
+Idle sessions and established streams waiting for application data do
+not initiate probes.
 
 1. **`auto` (Happy Eyeballs, default)**:
    - If `typeof WebTransport === "undefined"`, immediately connect via Wisp-over-WebSocket (`wss://`).

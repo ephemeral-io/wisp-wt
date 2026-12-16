@@ -158,6 +158,11 @@ export interface WispClientOptions {
    */
   handshakeTimeoutMs?: number;
   /**
+   * Probe a WebTransport session when a new stream waits this long for a
+   * response. Allow the same interval for the probe. Omit to disable.
+   */
+  streamProbeMs?: number;
+  /**
    * Duration (ms) to remember UDP/443 blockage and skip WebTransport.
    * @default 60000
    */

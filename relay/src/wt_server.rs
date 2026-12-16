@@ -399,6 +399,12 @@ async fn handle_tcp_stream(
         .await
         .context("WT stream kind read timed out")??;
 
+    if kind_buf[0] == stream_kind::PROBE {
+        send.write_all(&[0, 0]).await?;
+        send.finish().await?;
+        return Ok(());
+    }
+
     if kind_buf[0] == stream_kind::HTTP_PROXY {
         let mut hdr = [0u8; 3];
         tokio::time::timeout(STREAM_HEADER_TIMEOUT, recv.read_exact(&mut hdr))

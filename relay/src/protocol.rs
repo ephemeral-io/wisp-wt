@@ -6,6 +6,7 @@ pub mod stream_kind {
     pub const HTTP_PROXY: u8 = 0x02;
     pub const DNS: u8 = 0xf0;
     pub const ECHO: u8 = 0xf1;
+    pub const PROBE: u8 = 0xf2;
 }
 
 pub mod control_msg {

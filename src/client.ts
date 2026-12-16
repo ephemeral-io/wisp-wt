@@ -13,7 +13,7 @@ import type {
   WispUdpFlowEvents,
 } from "./types.ts";
 import { WispWebSocketSession } from "./ws-session.ts";
-import { WispWebTransportSession } from "./wt-session.ts";
+import { WispWebTransportSession, WispTransportStallError } from "./wt-session.ts";
 
 const DEFAULT_FALLBACK_DELAY_MS = 1500;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
@@ -121,8 +121,11 @@ export class WispClient {
         this.status = "connected";
         this.transport = sess.kind;
         this.connectPromise = null;
-        sess.onClosed(() => {
+        sess.onClosed((err) => {
           if (this.session === sess) {
+            if (err instanceof WispTransportStallError) {
+              this.udpBlockedUntil = Date.now() + (this.opts.udpBlockedCacheMs ?? DEFAULT_UDP_BLOCKED_CACHE_MS);
+            }
             this.session = null;
             this.status = "closed";
             this.emitState();

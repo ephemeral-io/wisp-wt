@@ -45,6 +45,13 @@ interface ActiveUdpFlow {
 
 const MAX_CONTROL_FRAME_BYTES = 65_536;
 
+export class WispTransportStallError extends Error {
+  constructor() {
+    super("WebTransport relay stopped responding to new streams");
+    this.name = "WispTransportStallError";
+  }
+}
+
 export class WispWebTransportSession implements WispSession {
   readonly kind = "webtransport" as const;
   motd: string | null = null;
@@ -60,6 +67,9 @@ export class WispWebTransportSession implements WispSession {
   private pendingPackets = 0;
   private readonly abort = new AbortController();
   private readonly transport: WebTransportLike;
+  private readonly streamProbeMs: number;
+  private probeTimer?: ReturnType<typeof setTimeout>;
+  private responses = 0;
   private ctrlWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
   private ctrlReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   private dgramWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
@@ -71,13 +81,14 @@ export class WispWebTransportSession implements WispSession {
   private readonly pendingUdpBinds = new Map<number, PendingUdpBind>();
   private readonly udpFlows = new Map<number, ActiveUdpFlow>();
 
-  private constructor(transport: WebTransportLike) {
+  private constructor(transport: WebTransportLike, streamProbeMs = 0) {
     this.transport = transport;
+    this.streamProbeMs = streamProbeMs;
   }
 
   static async connect(
     url: string,
-    opts: Pick<WispClientOptions, "serverCertificateHashes" | "authToken" | "WebTransportImpl" | "onIncomingConnection">,
+    opts: Pick<WispClientOptions, "serverCertificateHashes" | "authToken" | "WebTransportImpl" | "onIncomingConnection" | "streamProbeMs">,
     signal?: AbortSignal,
   ): Promise<WispWebTransportSession> {
     const WT = opts.WebTransportImpl ?? getGlobalCtor<WebTransportConstructor>("WebTransport");
@@ -89,7 +100,7 @@ export class WispWebTransportSession implements WispSession {
       ? { serverCertificateHashes: opts.serverCertificateHashes }
       : undefined;
     const transport = new WT(url, wtOpts);
-    const session = new WispWebTransportSession(transport);
+    const session = new WispWebTransportSession(transport, opts.streamProbeMs);
     // ready and closed may both reject during a failed handshake.
     void transport.closed.then(
       () => session.handleSessionClosed(null),
@@ -300,7 +311,29 @@ export class WispWebTransportSession implements WispSession {
     return this.openBidiStream(encodeHttpProxyConnectHeader(routeId, 0x01), events);
   }
 
+  // A transport can still accept writes and acknowledge QUIC packets while
+  // all new response streams hang. Test the same path without contacting a
+  // destination. A slow DNS server or TCP connect alone cannot fail this test.
+  private probe(): void {
+    if (this.closed || this.probeTimer !== undefined) return;
+    const responses = this.responses;
+    const bytes = this.bytesRx;
+    const stream = this.openBidiStream(Uint8Array.of(STREAM_KIND.PROBE), {
+      onConnect() {}, onData() {}, onEnd() {}, onDrain() {}, onClose() {},
+    });
+    stream.end();
+    this.probeTimer = setTimeout(() => {
+      this.probeTimer = undefined;
+      stream.destroy();
+      if (!this.closed && responses === this.responses && bytes === this.bytesRx) {
+        this.handleSessionClosed(new WispTransportStallError());
+      }
+    }, this.streamProbeMs);
+  }
+
   private openBidiStream(hdr: Uint8Array, events: WispTcpStreamEvents): WispTcpStream {
+    const timer = this.streamProbeMs > 0 && hdr[0] !== STREAM_KIND.PROBE
+      ? setTimeout(() => this.probe(), this.streamProbeMs) : undefined;
     let done = false;
     let counted = false;
     let detached = false;
@@ -318,6 +351,7 @@ export class WispWebTransportSession implements WispSession {
 
     const finish = (err: Error | null, silent = false) => {
       if (done) return;
+      clearTimeout(timer);
       done = true;
       this.tcpClosers.delete(finish);
       writeQueue.length = 0;
@@ -386,7 +420,7 @@ export class WispWebTransportSession implements WispSession {
 
         await writer.write(hdr);
         this.bytesTx += hdr.length;
-        if (hdr[0] === STREAM_KIND.DNS || hdr[0] === STREAM_KIND.ECHO) {
+        if (hdr[0] === STREAM_KIND.DNS || hdr[0] === STREAM_KIND.ECHO || hdr[0] === STREAM_KIND.PROBE) {
           // The request is complete. Send FIN before the reply and its FIN can race it.
           await writer.close();
           writeEnded = true;
@@ -409,12 +443,15 @@ export class WispWebTransportSession implements WispSession {
           }
         }
 
+        if (done) return;
+        clearTimeout(timer);
+        // Even THROTTLED or an older relay's INVALID_INFO proves liveness.
+        this.responses++;
         const status = resp[0] ?? WISP_CLOSE_REASON.UNSPECIFIED;
         if (status !== 0x00) {
           throw new WispCloseError(status);
         }
 
-        if (done) return;
         connected = true;
         events.onConnect();
         void pumpWrites();
@@ -600,6 +637,7 @@ export class WispWebTransportSession implements WispSession {
     if (this.closed) return;
     this.closed = true;
     this.closeError = err;
+    clearTimeout(this.probeTimer);
     this.abort.abort();
     try { this.transport.close({ closeCode: 0, reason: "session closed" }); } catch {}
     for (const finish of this.tcpClosers) finish(err ?? new Error("Session closed"));

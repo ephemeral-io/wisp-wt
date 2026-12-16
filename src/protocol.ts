@@ -9,6 +9,7 @@ export const STREAM_KIND = {
   HTTP_PROXY: 0x02,
   DNS: 0xf0,
   ECHO: 0xf1,
+  PROBE: 0xf2,
 } as const;
 
 export const CONTROL_MSG = {
