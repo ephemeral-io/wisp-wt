@@ -180,7 +180,7 @@ where
         if policy.broker.is_some() {
             exts.push(Extension {
                 id: ext_id::REVERSE,
-                data: vec![],
+                data: vec![1],
             });
         }
         if !disable_raw_tcp
@@ -241,14 +241,14 @@ where
             .any(|e| e.id == ext_id::ABSOLUTE_CREDIT);
         let info_tok = extract_token_from_info(&client_info);
         if let Some(broker) = &policy.broker {
-            if client_info
+            if let Some(ext) = client_info
                 .extensions
                 .iter()
-                .any(|e| e.id == ext_id::REVERSE)
+                .find(|e| e.id == ext_id::REVERSE)
             {
-                incoming = info_tok
-                    .as_deref()
-                    .and_then(|t| broker.consume(t, crate::reverse::Transport::Ws));
+                incoming = info_tok.as_deref().and_then(|t| {
+                    broker.consume(t, crate::reverse::Transport::Ws, ext.data == [1])
+                });
             }
             if incoming.is_none() {
                 send_ws_close(&out_tx, 0, close_reason::AUTH_INVALID_PASSWORD).await;

@@ -26,6 +26,7 @@ export {
 export type {
   AuthProxyRoute,
   ReverseHandler,
+  ReversePeer,
   ReverseSocket,
   WebSocketConstructor,
   WebSocketLike,

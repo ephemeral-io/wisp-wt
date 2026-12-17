@@ -1,16 +1,30 @@
 // SPDX-License-Identifier: MIT
 import { EXT_ID, encodeWsPacket, utf8Decode } from "./protocol.ts";
-import type { ReverseHandler, ReverseSocket, WebTransportBidiStreamLike } from "./types.ts";
+import type { ReverseHandler, ReversePeer, ReverseSocket, WebTransportBidiStreamLike } from "./types.ts";
 
 const valid = (s: string) => /^[a-zA-Z0-9_-]{1,64}$/.test(s);
 
+// The family tag is outside the legacy ASCII tunnel ID alphabet.
+function decodeOpen(bytes: Uint8Array) {
+  let peer: ReversePeer | undefined;
+  if (bytes[0] === 4) {
+    if (bytes.length < 8) return;
+    const port = (bytes[5]! << 8) | bytes[6]!;
+    peer = { ip: bytes.subarray(1, 5).join("."), port: port || undefined };
+    bytes = bytes.subarray(7);
+  }
+  if (!bytes.length || bytes.length > 64 || bytes.some((n) => n > 127)) return;
+  const tunnel = utf8Decode(bytes);
+  if (valid(tunnel)) return { tunnel, peer };
+}
+
 // An OPEN is the only data the server may send before ACCEPT. Header fields
-// may span arbitrary QUIC reads. Never accept a host or port from the relay.
+// may span arbitrary QUIC reads. Never accept a destination from the relay.
 async function readOpen(stream: WebTransportBidiStreamLike, signal: AbortSignal) {
   const reader = stream.readable.getReader();
   const cancel = () => { void reader.cancel().catch(() => {}); };
   signal.addEventListener("abort", cancel, { once: true });
-  const header = new Uint8Array(66);
+  const header = new Uint8Array(73);
   try {
     let n = 0;
     while (n < 2 || n < 2 + header[1]!) {
@@ -19,10 +33,10 @@ async function readOpen(stream: WebTransportBidiStreamLike, signal: AbortSignal)
       header.set(value, n);
       n += value.length;
     }
-    const tunnel = utf8Decode(header.subarray(2, n));
-    if (header[0] !== EXT_ID.REVERSE || n !== 2 + header[1]! || !valid(tunnel))
+    const result = decodeOpen(header.subarray(2, n));
+    if (header[0] !== EXT_ID.REVERSE || n !== 2 + header[1]! || !result)
       throw new Error("Invalid reverse OPEN");
-    return tunnel;
+    return result;
   } finally {
     signal.removeEventListener("abort", cancel);
     reader.releaseLock();
@@ -36,8 +50,8 @@ async function serve(stream: WebTransportBidiStreamLike, open: ReverseHandler, p
   let guest: ReverseSocket | undefined;
   let accepted = false;
   try {
-    const tunnel = await readOpen(stream, deadline);
-    guest = await open(tunnel, deadline);
+    const { tunnel, peer } = await readOpen(stream, deadline);
+    guest = await open(tunnel, deadline, peer);
     deadline.throwIfAborted();
     const writer = stream.writable.getWriter();
     try { await writer.write(Uint8Array.of(0)); } finally { writer.releaseLock(); }
@@ -129,14 +143,14 @@ export class ReverseWebSocket {
     const ch = this.channels.get(id);
     if (!ch) {
       if (op !== OPEN) return;
-      const name = utf8Decode(msg.subarray(1));
-      if (!id || this.channels.size >= 64 || !valid(name)) {
+      const request = decodeOpen(msg.subarray(1));
+      if (!id || this.channels.size >= 64 || !request) {
         this.send(frame(id, RESET));
         return;
       }
       const fresh = { abort: new AbortController() };
       this.channels.set(id, fresh);
-      void this.start(id, name, fresh).catch(() => this.end(id, true));
+      void this.start(id, request.tunnel, fresh, request.peer).catch(() => { if (this.channels.get(id) === fresh) this.end(id, true); });
       return;
     }
     if (op === RESET) return this.end(id, false);
@@ -160,10 +174,10 @@ export class ReverseWebSocket {
     } else this.end(id, true);
   }
 
-  private async start(id: number, name: string, ch: Channel) {
+  private async start(id: number, name: string, ch: Channel, peer?: ReversePeer) {
     const signal = ch.abort.signal;
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(9500)]);
-    const guest = await this.open(name, deadline);
+    const guest = await this.open(name, deadline, peer);
     if (deadline.aborted) {
       await guest.close();
       throw new Error("Reverse OPEN cancelled");

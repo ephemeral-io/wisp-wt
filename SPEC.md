@@ -210,22 +210,29 @@ When `--auth-proxy-config <path.json>` is enabled on the `wisp-wt` relay, the re
 
 ## Managed reverse streams (extension 0x14)
 
-A v2 client opts in with an empty REVERSE extension and a local
-`onIncomingConnection(tunnelId, signal)` handler. A managed relay requires
+A v2 client opts in with a REVERSE extension and a local
+`onIncomingConnection(tunnelId, signal, peer?)` handler. Extension data
+`01` advertises source-aware OPEN. Empty data selects legacy ID-only OPEN.
+The relay requires a source-aware client for a connect with a peer. A managed relay requires
 both the extension and an INFO bearer ticket. The supervisor sends separate
 SHA-256 ticket digests for WT and WS to the one relay that owns the lease.
 Tickets are single-use, valid for 40 seconds and never sent in URLs.
 A reconnect calls the client's `endpoints` provider for fresh credentials.
 
 The relay initiates a WT bidirectional stream with byte 0x14, one byte of
-length (1..64), then an ASCII tunnel ID ([A-Za-z0-9_-]). It waits for one byte
+payload length (1..71), then the OPEN payload. Both transports use the same
+payload. A legacy OPEN contains an ASCII tunnel ID ([A-Za-z0-9_-], 1..64).
+For a source-aware OPEN the ID is prefixed with byte 4, four IPv4 octets
+and the two-byte source port in network order (zero means unavailable).
+The peer identifies the remote source only. It never specifies a destination.
+The relay waits for one byte
 from the client, 0 on accept, 1 on rejection. Accepted streams carry raw TCP
 in both directions with independent FIN. A reset terminates the stream.
 Only client-side configuration maps an ID to a guest port.
 
 On Wisp v2 WebSocket fallback the normal little-endian packet header uses
 type 0x14, a server-allocated nonzero ID in its own space and an operation
-byte. OPEN (0) carries the ID string, ACCEPT (1) confirms a successful dial,
+byte. OPEN (0) carries the OPEN payload, ACCEPT (1) confirms a successful dial,
 DATA (2) carries 1..32768 bytes, FIN (3) closes the sending half, RESET (4)
 aborts both directions and CREDIT (5) permits the next DATA packet. ACCEPT
 allows one DATA in each direction. Retire one DATA only after completing
@@ -251,7 +258,7 @@ per connection with `secret`, lease `id`, and one of these operations.
 | routes | tunnels | Replace IDs without renewal |
 | status | | Read active transport |
 | revoke | | Close the lease and streams |
-| connect | tunnel | Open an authorized stream |
+| connect | tunnel, optional peer (IPv4:port) | Open an authorized stream |
 
 The first five operations reply with a JSON line containing `ok`,
 `pin` (base64 SHA-256 of the WebTransport certificate) and `transport`

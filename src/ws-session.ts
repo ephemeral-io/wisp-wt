@@ -151,7 +151,8 @@ export class WispWebSocketSession implements WispSession {
               exts.push({ id: EXT_ID.ABSOLUTE_CREDIT, data: new Uint8Array() });
             }
             if (opts.onIncomingConnection && extensions.has(EXT_ID.REVERSE)) {
-              exts.push({id: EXT_ID.REVERSE, data: new Uint8Array()});
+              const source = info.extensions.some((e) => e.id === EXT_ID.REVERSE && e.data[0] === 1);
+              exts.push({ id: EXT_ID.REVERSE, data: source ? Uint8Array.of(1) : new Uint8Array() });
             }
             if (opts.authToken) {
               exts.push({ id: EXT_ID.BEARER_AUTH, data: utf8Encode(opts.authToken) });

@@ -142,7 +142,7 @@ export class WispWebTransportSession implements WispSession {
       { id: EXT_ID.UDP_DATA, data: new Uint8Array(0) },
       { id: EXT_ID.STREAM_OPEN_CONFIRM, data: new Uint8Array(0) },
     ];
-    if (reverse) exts.push({id:EXT_ID.REVERSE, data:new Uint8Array()});
+    if (reverse) exts.push({ id: EXT_ID.REVERSE, data: Uint8Array.of(1) });
     if (authToken) {
       exts.push({ id: EXT_ID.BEARER_AUTH, data: utf8Encode(authToken) });
     }

@@ -21,7 +21,13 @@ export interface WebTransportDatagramsLike {
 export interface ReverseSocket extends WebTransportBidiStreamLike {
   close(): Promise<void>;
 }
-export type ReverseHandler = (tunnelId: string, signal: AbortSignal) => Promise<ReverseSocket>;
+/** Source supplied by the authenticated supervisor. Never a dial destination. */
+export interface ReversePeer {
+  ip: string;
+  /** Absent when the ingress proxy terminated the original connection. */
+  port?: number;
+}
+export type ReverseHandler = (tunnelId: string, signal: AbortSignal, peer?: ReversePeer) => Promise<ReverseSocket>;
 
 export interface WebTransportLike {
   readonly incomingBidirectionalStreams?: ReadableStream<WebTransportBidiStreamLike>;
