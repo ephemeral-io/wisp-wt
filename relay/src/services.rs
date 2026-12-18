@@ -102,7 +102,7 @@ pub async fn echo(policy: &SecurityPolicy, host: &str) -> Result<Vec<u8>, u8> {
     let addr = resolve_and_check_target(host, 1, policy)
         .await?
         .into_iter()
-        .find(SocketAddr::is_ipv4)
+        .next()
         .ok_or(close_reason::UNREACHABLE)?;
     let mut cmd = Command::new("ping");
     cmd.env_remove("WISP_CONTROL_SECRET");

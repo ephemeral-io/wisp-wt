@@ -132,7 +132,7 @@ After `UDP_BIND` / `UDP_BOUND` succeeds on the Control Stream, UDP packets are s
 
 ### 2.6 DNS and ICMP echo
 
-The relay advertises empty extensions `0xf0` (DNS) and `0xf1` (IPv4 echo) when enabled for the session. Each request opens one bidirectional stream with `[kind: extension ID][length: u16 LE][data]` and FIN. The response starts with the two-byte TCP status header, followed by the answer and FIN. DNS exchanges complete DNS messages. Echo takes a UTF-8 host and succeeds with an empty answer. A timeout returns `0x43`.
+The relay advertises empty extensions `0xf0` (DNS) and `0xf1` (IP echo) when enabled for the session. Each request opens one bidirectional stream with `[kind: extension ID][length: u16 LE][data]` and FIN. The response starts with the two-byte TCP status header, followed by the answer and FIN. DNS exchanges complete DNS messages. Echo takes a UTF-8 host and succeeds with an empty answer. A timeout returns `0x43`.
 
 On WebSocket the same IDs are CONNECT types with port zero. Wisp v2 advertises these in INFO. For legacy unkernel v1 clients the relay appends `kw` and a flags byte (bit 0 DNS, bit 1 echo) to the initial CONTINUE when either service is enabled. DNS uses an empty host followed by one DATA query. Echo uses the target host. Success sends one DATA answer and voluntary CLOSE.
 
@@ -212,7 +212,7 @@ When `--auth-proxy-config <path.json>` is enabled on the `wisp-wt` relay, the re
 
 A v2 client opts in with a REVERSE extension and a local
 `onIncomingConnection(tunnelId, signal, peer?)` handler. Extension data
-`01` advertises source-aware OPEN. Empty data selects legacy ID-only OPEN.
+`01` advertises IPv4 source-aware OPEN. `01 02` supports both IPv4 and IPv6. Empty data selects legacy ID-only OPEN.
 The relay requires a source-aware client for a connect with a peer. A managed relay requires
 both the extension and an INFO bearer ticket. The supervisor sends separate
 SHA-256 ticket digests for WT and WS to the one relay that owns the lease.
@@ -220,9 +220,9 @@ Tickets are single-use, valid for 40 seconds and never sent in URLs.
 A reconnect calls the client's `endpoints` provider for fresh credentials.
 
 The relay initiates a WT bidirectional stream with byte 0x14, one byte of
-payload length (1..71), then the OPEN payload. Both transports use the same
+payload length (1..83), then the OPEN payload. Both transports use the same
 payload. A legacy OPEN contains an ASCII tunnel ID ([A-Za-z0-9_-], 1..64).
-For a source-aware OPEN the ID is prefixed with byte 4, four IPv4 octets
+For a source-aware OPEN the ID is prefixed with byte 4 and four IPv4 octets or byte 6 and sixteen IPv6 octets,
 and the two-byte source port in network order (zero means unavailable).
 The peer identifies the remote source only. It never specifies a destination.
 The relay waits for one byte
@@ -258,7 +258,7 @@ per connection with `secret`, lease `id`, and one of these operations.
 | routes | tunnels | Replace IDs without renewal |
 | status | | Read active transport |
 | revoke | | Close the lease and streams |
-| connect | tunnel, optional peer (IPv4:port) | Open an authorized stream |
+| connect | tunnel, optional peer (IPv4:port or [IPv6]:port) | Open an authorized stream |
 
 The first five operations reply with a JSON line containing `ok`,
 `pin` (base64 SHA-256 of the WebTransport certificate) and `transport`

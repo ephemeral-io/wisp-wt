@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -22,7 +22,7 @@ const TICKET: Duration = Duration::from_secs(40);
 
 pub struct Incoming {
     tunnel: String,
-    peer: Option<SocketAddrV4>,
+    peer: Option<SocketAddr>,
     tcp: TcpStream,
     routes: watch::Receiver<Vec<String>>,
 }
@@ -33,9 +33,18 @@ pub enum Transport {
     Ws,
 }
 
+// Empty is ID-only, [1] understands IPv4, [1,2] understands both families.
+pub fn source_version(data: &[u8]) -> u8 {
+    match data {
+        [1] => 1,
+        [1, 2] => 2,
+        _ => 0,
+    }
+}
+
 #[derive(Default)]
 struct Slot {
-    source: bool,
+    source: u8,
     ticket: Option<String>,
     sender: Option<mpsc::Sender<Incoming>>,
 }
@@ -50,11 +59,11 @@ struct Grant {
 }
 
 impl Grant {
-    fn channel(&self, source: bool) -> Option<(&'static str, &mpsc::Sender<Incoming>)> {
+    fn channel(&self, source: u8) -> Option<(&'static str, &mpsc::Sender<Incoming>)> {
         for (kind, slot) in [("webtransport", &self.wt), ("websocket", &self.ws)] {
             if let Some(tx) = &slot.sender
                 && !tx.is_closed()
-                && (!source || slot.source)
+                && slot.source >= source
             {
                 return Some((kind, tx));
             }
@@ -85,7 +94,7 @@ enum Command {
     Revoke,
     Connect {
         tunnel: String,
-        peer: Option<SocketAddrV4>,
+        peer: Option<SocketAddr>,
     },
 }
 #[derive(Deserialize)]
@@ -109,7 +118,7 @@ impl Broker {
         &self,
         ticket: &str,
         transport: Transport,
-        source: bool,
+        source: u8,
     ) -> Option<mpsc::Receiver<Incoming>> {
         let digest = format!("{:x}", Sha256::digest(ticket.as_bytes()));
         let mut grants = self.0.lock().ok()?;
@@ -190,7 +199,13 @@ impl Broker {
             Command::Connect { tunnel, peer } => {
                 let grant = grants.get(&r.id).context("offline")?;
                 ensure!(grant.routes.borrow().contains(&tunnel), "unpublished");
-                let (_, tx) = grant.channel(peer.is_some()).context("offline")?;
+                let (_, tx) = grant
+                    .channel(match peer {
+                        None => 0,
+                        Some(SocketAddr::V4(_)) => 1,
+                        Some(SocketAddr::V6(_)) => 2,
+                    })
+                    .context("offline")?;
                 tx.try_send(Incoming {
                     tcp: tcp.take().unwrap(),
                     routes: grant.routes.subscribe(),
@@ -213,7 +228,7 @@ impl Broker {
             }
         }
         let g = grants.get(&r.id).context("offline")?;
-        Ok(g.channel(false).map(|(kind, _)| kind))
+        Ok(g.channel(0).map(|(kind, _)| kind))
     }
 
     async fn handle(&self, tcp: TcpStream, secret: &str, pin: &str) -> Result<()> {
@@ -285,11 +300,19 @@ async fn withdrawn(mut routes: watch::Receiver<Vec<String>>, tunnel: &str) -> Re
     anyhow::bail!("route withdrawn")
 }
 
-fn open_payload(tunnel: &str, peer: Option<SocketAddrV4>) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(7 + tunnel.len());
+fn open_payload(tunnel: &str, peer: Option<SocketAddr>) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(19 + tunnel.len());
     if let Some(peer) = peer {
-        payload.push(4);
-        payload.extend_from_slice(&peer.ip().octets());
+        match peer {
+            SocketAddr::V4(addr) => {
+                payload.push(4);
+                payload.extend_from_slice(&addr.ip().octets());
+            }
+            SocketAddr::V6(addr) => {
+                payload.push(6);
+                payload.extend_from_slice(&addr.ip().octets());
+            }
+        }
         payload.extend_from_slice(&peer.port().to_be_bytes());
     }
     payload.extend_from_slice(tunnel.as_bytes());
@@ -448,27 +471,35 @@ mod tests {
     async fn replacing_a_machine_grant_closes_the_previous_channel() {
         let broker = Broker::default();
         grant(&broker, "previous");
-        let mut rx = broker.consume("first", Transport::Wt, false).unwrap();
+        let mut rx = broker.consume("first", Transport::Wt, 0).unwrap();
         grant(&broker, "new");
         assert!(rx.recv().await.is_none());
-        assert!(broker.consume("first", Transport::Wt, false).is_some());
+        assert!(broker.consume("first", Transport::Wt, 0).is_some());
     }
 
     #[tokio::test]
     async fn single_use_transport_bound_revocable_leases() {
         let broker = Broker::default();
         grant(&broker, "lease");
-        assert!(broker.consume("first", Transport::Ws, true).is_none());
-        let mut wt = broker.consume("first", Transport::Wt, false).unwrap();
-        assert!(broker.consume("first", Transport::Wt, false).is_none());
+        assert!(broker.consume("first", Transport::Ws, 1).is_none());
+        let mut wt = broker.consume("first", Transport::Wt, 0).unwrap();
+        assert!(broker.consume("first", Transport::Wt, 0).is_none());
         // A source-aware OPEN must never degrade into an ID-only OPEN.
-        assert!(broker.0.lock().unwrap()["lease"].channel(true).is_none());
-        let mut ws = broker.consume("second", Transport::Ws, true).unwrap();
+        assert!(broker.0.lock().unwrap()["lease"].channel(1).is_none());
+        let mut ws = broker.consume("second", Transport::Ws, 1).unwrap();
         assert_eq!(
-            broker.0.lock().unwrap()["lease"].channel(true).unwrap().0,
+            broker.0.lock().unwrap()["lease"].channel(1).unwrap().0,
             "websocket"
         );
         assert_eq!(open_payload("legacy", None), b"legacy");
+        assert!(broker.0.lock().unwrap()["lease"].channel(2).is_none());
+        assert_eq!(source_version(&[1, 2]), 2);
+        assert_eq!(
+            open_payload("id", Some("[2001:db8::42]:4660".parse().unwrap())),
+            [
+                6, 32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 66, 18, 52, b'i', b'd'
+            ]
+        );
         let command = |command| Request {
             secret: String::new(),
             id: "lease".into(),
@@ -503,7 +534,7 @@ mod tests {
     async fn route_removal_cancels_open_without_closing_the_lease() {
         let broker = Broker::default();
         grant(&broker, "lease");
-        let mut rx = broker.consume("second", Transport::Ws, true).unwrap();
+        let mut rx = broker.consume("second", Transport::Ws, 1).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap())
             .await

@@ -150,9 +150,13 @@ async fn run_wt_session(
     let mut incoming = None;
     if let Some(broker) = &policy.broker {
         if let Some(ext) = reverse {
-            incoming = info_token
-                .as_deref()
-                .and_then(|t| broker.consume(t, crate::reverse::Transport::Wt, ext.data == [1]));
+            incoming = info_token.as_deref().and_then(|t| {
+                broker.consume(
+                    t,
+                    crate::reverse::Transport::Wt,
+                    crate::reverse::source_version(&ext.data),
+                )
+            });
         }
         if incoming.is_none() {
             ctrl_send
@@ -200,11 +204,10 @@ async fn run_wt_session(
     if incoming.is_some() {
         server_exts.push(Extension {
             id: ext_id::REVERSE,
-            data: if reverse.is_some_and(|e| e.data == [1]) {
-                vec![1]
-            } else {
-                vec![]
-            },
+            data: reverse
+                .filter(|e| crate::reverse::source_version(&e.data) > 0)
+                .map(|e| e.data.clone())
+                .unwrap_or_default(),
         });
     }
     let large_udp = raw

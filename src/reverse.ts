@@ -7,11 +7,15 @@ const valid = (s: string) => /^[a-zA-Z0-9_-]{1,64}$/.test(s);
 // The family tag is outside the legacy ASCII tunnel ID alphabet.
 function decodeOpen(bytes: Uint8Array) {
   let peer: ReversePeer | undefined;
-  if (bytes[0] === 4) {
-    if (bytes.length < 8) return;
-    const port = (bytes[5]! << 8) | bytes[6]!;
-    peer = { ip: bytes.subarray(1, 5).join("."), port: port || undefined };
-    bytes = bytes.subarray(7);
+  const family = bytes[0];
+  if (family === 4 || family === 6) {
+    const end = family === 4 ? 5 : 17;
+    if (bytes.length < end + 3) return;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const ip = family === 4 ? bytes.subarray(1, end).join(".") :
+      Array.from({ length: 8 }, (_, i) => view.getUint16(1 + i * 2).toString(16)).join(":");
+    peer = { ip, port: view.getUint16(end) || undefined };
+    bytes = bytes.subarray(end + 2);
   }
   if (!bytes.length || bytes.length > 64 || bytes.some((n) => n > 127)) return;
   const tunnel = utf8Decode(bytes);
@@ -24,7 +28,7 @@ async function readOpen(stream: WebTransportBidiStreamLike, signal: AbortSignal)
   const reader = stream.readable.getReader();
   const cancel = () => { void reader.cancel().catch(() => {}); };
   signal.addEventListener("abort", cancel, { once: true });
-  const header = new Uint8Array(73);
+  const header = new Uint8Array(85);
   try {
     let n = 0;
     while (n < 2 || n < 2 + header[1]!) {

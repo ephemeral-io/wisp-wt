@@ -180,7 +180,7 @@ where
         if policy.broker.is_some() {
             exts.push(Extension {
                 id: ext_id::REVERSE,
-                data: vec![1],
+                data: vec![1, 2],
             });
         }
         if !disable_raw_tcp
@@ -247,7 +247,11 @@ where
                 .find(|e| e.id == ext_id::REVERSE)
             {
                 incoming = info_tok.as_deref().and_then(|t| {
-                    broker.consume(t, crate::reverse::Transport::Ws, ext.data == [1])
+                    broker.consume(
+                        t,
+                        crate::reverse::Transport::Ws,
+                        crate::reverse::source_version(&ext.data),
+                    )
                 });
             }
             if incoming.is_none() {
